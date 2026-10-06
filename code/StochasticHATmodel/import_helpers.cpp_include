@@ -1,0 +1,366 @@
+#include <string>
+#include <vector>
+#include <array>
+
+// #ifndef MEX_HPP
+//     #define MEX_HPP
+    #include <mex.hpp>
+    #include <mexAdapter.hpp>
+// #endif
+
+struct SafeStruct {
+    matlab::data::Struct matlab_struct;
+
+    // This is only decalred mutable because Matlab's API doesn't provide a const iterator (!!!)
+    mutable matlab::data::Range<matlab::data::ForwardIterator, matlab::data::MATLABFieldIdentifier const> names;
+
+
+    matlab::data::Array operator[](std::string const& idx) const {
+        try {
+            return matlab_struct[idx];
+        } catch(std::exception const& e) {
+            throw std::string("Error getting field: ") + idx + " - " + std::string(e.what());
+        } catch(std::string const& e) {
+            throw std::string("Error getting field: ") + idx + " - " + e;
+        } catch(const char* const& e) {
+            throw std::string("Error getting field: ") + idx + " - " + std::string(e);
+        } catch(...) {
+            throw std::string("Error getting field: ") + idx;
+        }
+    }
+
+    bool contains(std::string const& name) const {
+        return std::find(names.begin(),names.end(),name) != names.end();
+    }
+
+    operator matlab::data::Struct() const {
+        return matlab_struct;
+    }
+
+    SafeStruct(matlab::data::StructArray const& other) : matlab_struct(other[0]), names(other.getFieldNames()) {};
+};
+
+namespace import_helpers {
+
+    /**
+     * @brief A function that determines whether a MatLab object's type is either an int type or a double
+     *
+     * @param type the matlab ArrayType ob the object
+     * @return bool whether the type is int compatible
+     */
+    bool isIntCompatible(matlab::data::ArrayType type) {
+        using matlab::data::ArrayType;
+        return (
+            type == ArrayType::DOUBLE ||
+            type == ArrayType::INT8 ||
+            type == ArrayType::INT16 ||
+            type == ArrayType::INT32 ||
+            type == ArrayType::INT64
+        ) && !(
+            type == ArrayType::COMPLEX_DOUBLE ||
+            type == ArrayType::COMPLEX_INT8 ||
+            type == ArrayType::COMPLEX_INT16 ||
+            type == ArrayType::COMPLEX_INT32 ||
+            type == ArrayType::COMPLEX_INT64
+        );
+    }
+
+    /**
+     * @brief A function that rounds doubles to ints
+     *
+     * @param in a double
+     * @return int the input but rounded to the nearest integer (0.5 rounds up)
+     */
+    int round(double in) {
+        return static_cast<int>(in+0.5);
+    }
+    /**
+     * @brief An overload of round for int(int). Does nothing
+     * THis function is provided for consitency only
+     *
+     * @param in an integer
+     * @return int the same integer
+     */
+    int round(int in) {return in;}
+
+    /**
+     * @brief A function to round a std::vector of numerics to a std::vector of ints
+     *
+     * @tparam T the type of the numbers in the container (int or double)
+     * @param in the std::vector to be rounded
+     * @return std::vector<int> the rounded std::vector
+     */
+    template<typename T>
+    std::vector<int> round(std::vector<T> const& in) {
+        std::vector<int> out(in.size());
+        for (auto it = in.begin();it != in.end();++it) {
+            size_t ix = it - in.begin();
+            out[ix] = round(*it);
+        }
+        return out;
+    }
+    /**
+     * @brief A function to round an array of numerics to a std::vector of ints
+     *
+     * @tparam T the type of the numbers in the array (int or double)
+     * @tparam n the size of the array
+     * @param in the array to be rounded
+     * @return std::array<int> the rounded array
+     */
+    template<typename T, size_t n>
+    std::array<int,n> round(std::array<T,n> in) {
+        std::array<int,n> out;
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = round(in[i]);
+        }
+        return out;
+    }
+
+    /**
+     * @brief A function to convert a matlab Array to a std::std::vector of its elements
+     *
+     * @tparam T the type of the array elements
+     * @param array the matlab Array
+     * @return std::vector<T> the std::vector of elements
+     */
+    template<typename T>
+    std::vector<T> typedVector(matlab::data::Array array) {
+        matlab::data::TypedArray<T> typed_array = array;
+        return std::vector<T>(typed_array.begin(),typed_array.end());
+    }
+    template<typename T>
+    std::vector<T> typedVector(matlab::data::Array array, size_t step, size_t offset) {
+        matlab::data::TypedArray<T> typed_array = array;
+        std::vector<T> out_vector = {};
+        for (typename matlab::data::TypedArray<T>::iterator it = typed_array.begin() + offset; it < typed_array.end(); it += step) {
+            out_vector.push_back(*it);
+        }
+        return out_vector;
+    }
+
+    /**
+     * @brief A function to convert a matlab Array to a std::array of its elements
+     *
+     * @tparam T the type of the array elements
+     * @tparam n the size of the array
+     * @param in_array the matlab Array
+     * @return std::array<T,n> the std::vector of elements
+     */
+    template<typename T, size_t n>
+    std::array<T,n> typedArray(matlab::data::Array in_array) {
+        size_t numel = n;
+        matlab::data::TypedArray<T> typed_array = in_array;
+        std::array<T,n> out_array = {}; // Zero initisalised for if we are only part filling the array
+        if (in_array.getNumberOfElements() > n) {
+            throw std::string(
+                "typedArray called with too many elements. Size should have been " +
+                std::to_string(n) + " but got " + std::to_string(in_array.getNumberOfElements()) + " instead."
+            );
+        } else if (in_array.getNumberOfElements() < n)  {
+            numel = in_array.getNumberOfElements(); // reduce n so our loop doesn't overflow
+        }
+        for (size_t i = 0; i < numel; i++) {
+            out_array[i] = typed_array[i];
+        }
+        return out_array;
+    }
+    template<typename T, size_t n>
+    std::array<T,n> typedArray(matlab::data::Array in_array, size_t step, size_t offset) {
+        size_t numel = n;
+        matlab::data::TypedArray<T> typed_array = in_array;
+        std::array<T,n> out_array = {}; // Zero initisalised for if we are only part filling the array
+        if (in_array.getNumberOfElements() > n*step) {
+            throw std::string(
+                "typedArray called with too many elements. Size should have been " +
+                std::to_string(n*step) + " but got " + std::to_string(in_array.getNumberOfElements()) + " instead."
+            );
+        } else if (in_array.getNumberOfElements() < n*step)  {
+            numel = in_array.getNumberOfElements() / step + (offset < in_array.getNumberOfElements() % step); // reduce n so our loop doesn't overflow
+        }
+        typename matlab::data::TypedArray<T>::iterator it = typed_array.begin() + offset;
+        static_assert(n <= std::numeric_limits<typename matlab::data::TypedArray<T>::iterator::difference_type>::max()); // Make sure we won't get any weird overflows
+        for (size_t i = 0; i < numel; ++i, it += step) {
+            out_array[i] = *it;
+        }
+        return out_array;
+    }
+
+    /**
+     * @brief Converts a MatLab array to a scalar, by taking its first element
+     *          This is designed to be used on 1x1 arrays, so the first element is the only element
+     *
+     * @tparam T the type of the element
+     * @param array The Matlab array containing the element
+     * @return T the element
+     */
+    template<typename T>
+    T typedScalar(matlab::data::Array array) {
+        matlab::data::TypedArray<T> typed_array = array;
+        return typed_array[0];
+    }
+    template<typename T>
+    T typedScalar(matlab::data::Array array, size_t offset) {
+        matlab::data::TypedArray<T> typed_array = array;
+        return typed_array[offset];
+    }
+
+    /**
+     * @brief A function that accepts a matlab scalar string or char array and converts it to a scalar std::string
+     *
+     * @param array either a Matlab string scalar or a cell array
+     * @return string The string contained in the Array
+     */
+    std::string stringScalar(matlab::data::Array array) {
+        if (array.getType() == matlab::data::ArrayType::MATLAB_STRING) {
+            matlab::data::StringArray typed_array = array;
+            std::string s = typed_array[0];
+            return s;
+        } else if (array.getType() == matlab::data::ArrayType::CHAR) {
+            matlab::data::TypedArray<char16_t> typed_array = array;
+            std::string s(typed_array.begin(),typed_array.end());
+            return s;
+        } else {
+            if (isIntCompatible(array.getType())) {
+                if (array.getType() == matlab::data::ArrayType::DOUBLE) {
+                    matlab::data::TypedArray<double> typed_array = array;
+                    if (typed_array[0] == 0) {
+                        return "";
+                    }
+                } else {
+                    matlab::data::TypedArray<int> typed_array = array;
+                    if (typed_array[0] == 0) {
+                        return "";
+                    }
+                }
+            } else if (array.getType() == matlab::data::ArrayType::CELL && array.getNumberOfElements() == 0) {
+                return "";
+            }
+            throw std::string("Error in mex code: Non-string compatible element given to stringScalar(Array)");
+        }
+    }
+
+    /**
+     * @brief A function to convert a Matlab string std::vector or cell array of char arrays to a std::std::vector of std::strings
+     *
+     * @param array the Matlab Array of strings
+     * @return std::vector<string> a std::std::vector of the same strings as std::string
+     */
+    std::vector<std::string> stringVector(matlab::data::Array array) {
+        if (array.getType() == matlab::data::ArrayType::MATLAB_STRING) {
+            matlab::data::StringArray typed_array = array;
+            std::vector<std::string> sv(typed_array.begin(),typed_array.end());
+            return sv;
+        } else if (array.getType() == matlab::data::ArrayType::CELL) {
+            matlab::data::CellArray typed_array = array;
+            size_t n = typed_array.getNumberOfElements();
+            std::vector<std::string> sv(n);
+            for (size_t i = 0; i < n; ++i) {
+                matlab::data::Array cell = typed_array[i];
+                if (cell.getType() != matlab::data::ArrayType::CHAR) {
+                    throw std::string("Cell "+std::to_string(i)+" is not a char array");
+                }
+                matlab::data::TypedArray<char16_t> typed_cell = cell;
+                std::string s(typed_cell.begin(),typed_cell.end());
+                sv[i] = s;
+            }
+            return sv;
+        } else {
+            try {
+                return {stringScalar(array)};
+            } catch (...) {
+                throw std::string("Error in mex code: Non-string-vector compatible element given to stringVector(Array)");
+                // std::vector<std::string> sv(0);
+                // return sv;
+            }
+        }
+    }
+
+    /**
+     * @brief A string hashing function used for switch statements
+     * (keeps the code readable for minimal performance penalty)
+     *
+     * This function was taken from a Stack Overflow answer by user "Nick"
+     * https://stackoverflow.com/a/46711735 on https://stackoverflow.com/questions/650162/
+     *
+     * @param s the string to hash
+     * @param off The offset into the string (used only for recursion)
+     * @return constexpr unsigned int
+     */
+    constexpr unsigned int hash(const char *s, int off = 0) {
+        return !s[off] ? 5381 : (hash(s, off+1)*33) ^ s[off];
+    }
+
+    /**
+     * @brief Call hash on a std::string by converting it to a c string.
+     *
+     * @param s a string
+     * @return unsigned int the hash
+     */
+    unsigned int hash(std::string const& s) {
+        return hash(s.c_str());
+    }
+    /**
+     * @brief A utility function to concatenate a container of strings into one string
+     *
+     * @tparam Container The type of container (must have .begin() and .end() methods returning InputIterators)
+     * @param vec        The container of strings
+     * @param delimiter  The delimited to separate the elements. Default is ", "
+     * @return string    The combined string
+     */
+    template<typename Container>
+    std::string combineWithDelim(Container &vec, std::string delimiter = ", ") {
+        return std::accumulate(
+            std::next(vec.begin()),
+            vec.end(),
+            *vec.begin(),
+            [&delimiter](std::string const& a, std::string const& b) {
+                return a + delimiter + b;
+            }
+        );
+    }
+    /**
+     * @brief A utility function to concatenate a container of objects into one string
+     * Similar to the above, but for any objects on which std::to_string can be callled
+     *
+     * @tparam Container The type of container (must have .begin() and .end() methods returning InputIterators)
+     * @tparam T         The type of the elements of the container
+     * @param vec        The container of elements
+     * @param delimiter  The delimited to separate the elements. Default is ", "
+     * @return string    The combined string
+     */
+    template<typename Container,typename T>
+    std::string combineWithDelim(Container &vec, std::string delimiter = ", ") {
+        return std::accumulate(
+            std::next(vec.begin()),
+            vec.end(),
+            std::to_string(*vec.begin()),
+            [&delimiter](std::string const& a, T b) {
+                return a + delimiter + std::to_string(b);
+            }
+        );
+    }
+
+    inline bool stringToBool(std::string const& s) {
+        return s[0] == 'Y' || s[0] == 'T' || s[0] == 'y' || s[0] == 't' || s[0] == '1';
+    }
+
+    template <typename Out_Type,typename In_Type> std::vector<Out_Type> convertVector(std::vector<In_Type> const& in) {
+        return std::vector<Out_Type>(in.begin(),in.end());
+    }
+
+    double reactiveScalarWithDefault(matlab::data::Array value, matlab::data::Array backup) {
+        if (value.getType() == matlab::data::ArrayType::DOUBLE) {
+            return typedScalar<double>(value);
+        } else try {
+            std::string stringvalue = stringScalar(value);
+            if (stringvalue == "AsStrat") {
+                return typedScalar<double>(backup);
+            } else {
+                throw std::string("String value is not AsStrat");
+            }
+        } catch(std::exception const& e) {
+            throw std::string("Error reading reactive scalar - ") + e.what();
+        }
+    }
+
+}

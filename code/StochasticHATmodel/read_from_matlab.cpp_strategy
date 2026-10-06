@@ -1,0 +1,2293 @@
+#include "model.hpp"
+#include "read_from_matlab.hpp"
+#include "triggers.hpp"
+#include "triggerlist.hpp"
+#include "effects.hpp"
+#include "trigger_modifying_effects.hpp"
+#include "timelist.hpp"
+
+#include <set>
+#include <vector>
+#include <optional>
+#include <cmath>
+
+#include "import_helpers.cpp_include"
+
+namespace read_from_matlab {
+
+    ModelInstance generateInstance(matlab::mex::ArgumentList inputs, std::ostream& out_stream) {
+
+        if (inputs.size() < 5 || inputs.size() > 8) {
+            throw std::string("You must provide 5-8 arguments. meff, ICs, Data, Paras, ProjStrat, [num_realisations = 1], [options = (tau=1)], [ReactiveParams = none]");
+        };
+
+        size_t num_realisations;
+
+        if (inputs.size() >= 6) {
+            if (
+                inputs[5].getType() != matlab::data::ArrayType::DOUBLE ||
+                inputs[5].getNumberOfElements() != 1
+            ) {
+                throw std::string("Input 6 (num_realisations) must be a real scalar double");
+            } else {
+                matlab::data::TypedArray<double> num_realisations_array = inputs[5];
+                if (num_realisations_array[0] < 1) {
+                    throw std::string("Number of realisations must be a positive integer");
+                }
+                num_realisations = static_cast<size_t>(import_helpers::round(num_realisations_array[0]));
+            }
+        } else {
+            num_realisations = 1;
+        }
+
+        double tau;
+        bool legacy_annual_passive_values;
+        int base_salt;
+        bool reproducible_method;
+
+        if (inputs.size() >= 7) {
+            if (
+                inputs[6].getType() != matlab::data::ArrayType::STRUCT ||
+                inputs[6].getNumberOfElements() != 1
+            ) {
+                throw std::string("Input 7 (options) must be a (scalar) struct");
+            } else {
+                matlab::data::StructArray options_array = inputs[6];
+                SafeStruct options_struct = options_array;
+
+                if (!options_struct.contains("tau")) {
+                    throw std::string("options struct must contain tau");
+                } else {
+                    matlab::data::Array tau_array_untyped = options_struct["tau"];
+                    if (
+                        tau_array_untyped.getType() != matlab::data::ArrayType::DOUBLE ||
+                        tau_array_untyped.getNumberOfElements() != 1
+                    ) {
+                        throw std::string("options.tau must be a real scalar double");
+                    } else {
+                        matlab::data::TypedArray<double> tau_array = tau_array_untyped;
+                        if (tau_array[0] <= 0 ) {
+                            throw std::string("Tau must be positive");
+                        }
+                        tau = tau_array[0];
+                    }
+                }
+
+                if (!options_struct.contains("base_salt")) {
+                    throw std::string("options struct must contain base_salt");
+                } else {
+                    matlab::data::Array base_salt_array_untyped = options_struct["base_salt"];
+                    if (
+                        base_salt_array_untyped.getType() != matlab::data::ArrayType::INT32 ||
+                        base_salt_array_untyped.getNumberOfElements() != 1
+                    ) {
+                        throw std::string("options.base_salt must be an INT32 value");
+                    } else {
+                        matlab::data::TypedArray<int> base_salt_array = base_salt_array_untyped;
+                        if (base_salt_array[0] < 0 ) {
+                            throw std::string("base_salt must be positive");
+                        }
+                        base_salt = base_salt_array[0];
+                    }
+                }
+
+                if (!options_struct.contains("reproducible_method")) {
+                    throw std::string("options struct must contain reproducible_method");
+                } else {
+                    matlab::data::Array reproducible_method_array_untyped = options_struct["reproducible_method"];
+                    if (
+                        reproducible_method_array_untyped.getType() != matlab::data::ArrayType::LOGICAL ||
+                        reproducible_method_array_untyped.getNumberOfElements() != 1
+                    ) {
+                        throw std::string("options.reproducible_method must be a logical");
+                    } else {
+                        matlab::data::TypedArray<bool> reproducible_method_array = reproducible_method_array_untyped;
+                        reproducible_method = reproducible_method_array[0];
+                    }
+                }
+
+
+                if (!options_struct.contains("legacy_annual_passive_values")) {
+                    throw std::string("options struct must contain legacy_annual_passive_values");
+                } else {
+                    matlab::data::Array legacy_annual_passive_values_array_untyped = options_struct["legacy_annual_passive_values"];
+                    if (
+                        legacy_annual_passive_values_array_untyped.getType() != matlab::data::ArrayType::LOGICAL ||
+                        legacy_annual_passive_values_array_untyped.getNumberOfElements() != 1
+                    ) {
+                        throw std::string("options.legacy_annual_passive_values must be a logical");
+                    } else {
+                        matlab::data::TypedArray<bool> legacy_annual_passive_values_array = legacy_annual_passive_values_array_untyped;
+                        legacy_annual_passive_values = legacy_annual_passive_values_array[0];
+                    }
+                }
+
+
+            }
+        } else {
+            throw std::string("Options object must be provided");
+        }
+
+        if (legacy_annual_passive_values) {
+            out_stream << "Warning: You're using legacy annual passive values (passive rates are rounded to the rate at the start of the year). Make sure this is what you want!";
+        }
+
+        if (!reproducible_method) {
+            out_stream << "Warning: You're using the older, non reproducible version of the stochastic model. Make sure this is what you want!";
+        }
+
+        if (inputs[0].getType() != matlab::data::ArrayType::DOUBLE ||
+            inputs[0].getNumberOfElements() != 1)
+        {
+            throw std::string("Input 1 (meff) must be a real scalar double");
+        }
+
+        ICcontainer initial_conditions = loadICs(inputs[1],num_realisations);
+
+        // TODO: Add type checks on these arguments
+
+        matlab::data::TypedArray<double> const& meff_matlab_array = inputs[0];
+        matlab::data::StructArray const& data_matlab_array = inputs[2];
+        matlab::data::StructArray const& paras_matlab_array = inputs[3];
+        matlab::data::StructArray const& strat_matlab_array = inputs[4];
+
+        double start_time, end_time;
+        {
+            std::vector<double> years = import_helpers::typedVector<double>(SafeStruct(data_matlab_array)["Years"]);
+            std::vector<double> screen_years = import_helpers::typedVector<double>(SafeStruct(data_matlab_array)["ModelScreeningTime"]);
+            //start_time = std::min(years[0],screen_years[0]);
+            start_time = screen_years[0];
+            end_time = std::max(years.back()+1,floor(screen_years.back())+1);
+        }
+
+        std::shared_ptr<TimeTriggerList> time_triggers = std::make_shared<TimeTriggerList>();
+        std::shared_ptr<UnsampledCaseTriggerList> case_triggers = std::make_shared<UnsampledCaseTriggerList>();
+        std::shared_ptr<SampledCaseTriggerList> sampled_case_triggers = std::make_shared<SampledCaseTriggerList>();
+
+        std::vector<std::shared_ptr<TimeTrigger>> vc_triggers;
+
+        bool fast_forward_after_no_infection = true;
+
+        CurrentParas start_paras = findStartParas(start_time,meff_matlab_array,data_matlab_array,paras_matlab_array,strat_matlab_array,*time_triggers,vc_triggers, out_stream, fast_forward_after_no_infection);
+
+        std::vector<std::shared_ptr<TimeTrigger>> screeningTriggers = makeScreeningTriggers(data_matlab_array,paras_matlab_array,strat_matlab_array, out_stream);
+
+        std::string casedef_str = import_helpers::stringScalar(SafeStruct(strat_matlab_array)["CaseDef"]);
+        if (start_paras.active.specificityLab() != 1 && (casedef_str == "ExcFPs" || casedef_str == "Parasitol")) {
+            std::cerr << "Warning: Lab spec is not 1 and you're using a case definition excluding false positives. Be aware this means that reactive decsions will be made based on some hypothetical third perfect [sens=1,spec=1] test result (not screening test [sensRDT/specRDT] or confirmation test [sensLab/specLab]) that isn't necessarily being performed. Make sure this is definitely what you want!\n";
+            std::cerr << "Paras: " << start_paras.active.print() << "\n";
+        }
+
+         // If we're running reactive (i.e. a Reactive parameters object has been provided to StochasticHATmodel)
+        if (inputs.size() >= 8) {
+
+            #ifdef DEBUG_PRINT
+                out_stream << "Loading reactive parameters\n";
+            #endif
+
+            matlab::data::StructArray const& reactive_matlab_array = inputs[7];
+            makeReactiveTriggers(time_triggers,case_triggers,sampled_case_triggers,data_matlab_array,paras_matlab_array,strat_matlab_array,reactive_matlab_array,screeningTriggers,vc_triggers,num_realisations, out_stream);
+        }
+
+        // Copy over the screening triggers to the end of the main triggerlist.
+        time_triggers->insert(
+            screeningTriggers.begin(),
+            screeningTriggers.end()
+        );
+
+        long seed = static_cast<long>(time(NULL));
+
+        return ModelInstance(
+            start_paras,
+            initial_conditions,
+            start_time,
+            end_time,
+            num_realisations,
+            tau,
+            legacy_annual_passive_values,
+            seed,
+            base_salt,
+            reproducible_method,
+            fast_forward_after_no_infection,
+            rng,
+            time_triggers,
+            case_triggers,
+            sampled_case_triggers,
+            out_stream
+        );
+    }
+
+    std::vector<int> output_years(matlab::mex::ArgumentList inputs)
+    {
+        matlab::data::StructArray data_matlab_array = inputs[2];
+        std::vector<double> years = import_helpers::typedVector<double>(SafeStruct(data_matlab_array)["Years"]);
+        return import_helpers::round(years);
+    }
+
+    ICcontainer loadICs(matlab::data::Array const& ics_matlab_argument, size_t num_realisations) {
+        if (
+            ics_matlab_argument.getType() == matlab::data::ArrayType::STRUCT &&
+            (ics_matlab_argument.getNumberOfElements() == 1 || ics_matlab_argument.getNumberOfElements() == num_realisations)
+        ) {
+            return loadICs(matlab::data::StructArray(ics_matlab_argument),num_realisations);
+        } else if (
+            ics_matlab_argument.getType() == matlab::data::ArrayType::CELL &&
+            (ics_matlab_argument.getNumberOfElements() == 16 || ics_matlab_argument.getNumberOfElements() == 17)
+        ) {
+            return loadICs(matlab::data::CellArray(ics_matlab_argument),num_realisations);
+        } else {
+            throw std::string("Input 2 (ICs) must be a scalar struct or cell array of length 15 or 16");
+        }
+    }
+    ICcontainer loadICs(matlab::data::StructArray const& ics_matlab_struct_array, size_t num_realisations) {
+        using namespace import_helpers;
+        auto fields_it = ics_matlab_struct_array.getFieldNames();
+
+        const std::set<std::string> given_field_names(fields_it.begin(),fields_it.end());
+        const std::vector<std::string> true_field_names_ordered = {
+            "S_H", "E_H", "IS_H", "I1_H",
+            "I2_H", "R_H", "S_A",
+            "E_A", "I_A", "P_V",
+            "S_V", "G_V", "E1_V",
+            "E2_V", "E3_V", "I_V", "area_coverage"
+        };
+        std::set<std::string> true_field_names_set(true_field_names_ordered.begin(),true_field_names_ordered.end());
+        std::set<std::string> required_field_names_set;
+        std::copy_if(
+            true_field_names_set.begin(),
+            true_field_names_set.end(),
+            std::inserter(required_field_names_set,required_field_names_set.end()),
+            [](std::string const& x){return x != "IS_H";}
+        );
+
+        const bool asymp = given_field_names.find("IS_H") != given_field_names.end();
+        // const size_t num_fields = 15 + asymp; //true_field_names_ordered.size();
+
+        if (given_field_names != true_field_names_set) {
+            throw std::string("Argument 2 (ICs) is a struct of the incorrect format.");
+        } else {
+            const matlab::data::Struct ics_matlab_struct_scalar = ics_matlab_struct_array[0];
+            std::vector<matlab::data::Array> values;
+            size_t i = 0;
+            ICcontainer::NumICs num_ICs = ICcontainer::NumICs::UNDECIDED;
+            for (std::string const &fieldname : true_field_names_ordered){
+                matlab::data::Array field = ics_matlab_struct_scalar[fieldname];
+                if (field.getType() != matlab::data::ArrayType::DOUBLE) {
+                    throw std::string("Field ICs." + fieldname + "is not a double");
+                }
+                matlab::data::ArrayDimensions dims = field.getDimensions();
+                if (dims[0] == num_realisations && num_ICs != ICcontainer::NumICs::ONE_ROW) {
+                    num_ICs = ICcontainer::NumICs::ROW_PER_SAMPLE;
+                } else if (dims[0] == 1 && num_ICs != ICcontainer::NumICs::ROW_PER_SAMPLE) {
+                    num_ICs = ICcontainer::NumICs::ONE_ROW;
+                } else {
+                    throw std::string("Field ICs." + fieldname + " should either have one row or one row per realisation. All fields must also have the same number of rows");
+                }
+                switch (hash(fieldname)) {
+                    case hash("S_H"):
+                    case hash("E_H"):
+                    case hash("IS_H"):
+                    case hash("I1_H"):
+                    case hash("I2_H"):
+                    case hash("R_H"):
+                    if (dims[1] > num_pop_classes) {
+                        throw std::string("Field ICs." + fieldname + " should have one column for each population class.");
+                    }
+                    break;
+                    case hash("P_V"):
+                    case hash("S_V"):
+                    case hash("G_V"):
+                    case hash("E1_V"):
+                    case hash("E2_V"):
+                    case hash("E3_V"):
+                    case hash("I_V"):
+                    case hash("area_coverage"):
+                    if (dims[1] > num_vector_classes) {
+                        throw std::string("Field ICs." + fieldname + " should have one column for each vector class (i.e. 2).");
+                    }
+                    break;
+                    default:
+                    if (dims[1] != 1) {
+                        throw std::string("Field ICs." + fieldname + " should have one column");
+                    }
+                }
+
+                values[i++] = field;
+            }
+            if (num_ICs == ICcontainer::NumICs::ONE_ROW) {
+                return ICcontainer(State(
+                    import_helpers::round(typedArray<double,num_pop_classes>(values[0])),
+                    import_helpers::round(typedArray<double,num_pop_classes>(values[1])),
+                    import_helpers::round(typedArray<double,num_pop_classes>(values[2])),
+                    import_helpers::round(typedArray<double,num_pop_classes>(values[3])),
+                    import_helpers::round(typedArray<double,num_pop_classes>(values[4])),
+                    asymp ? import_helpers::round(typedArray<double,num_pop_classes>(values[5])) : std::array<int,num_pop_classes>{},
+                    import_helpers::round(typedScalar<double>(values[6])),
+                    import_helpers::round(typedScalar<double>(values[7])),
+                    import_helpers::round(typedScalar<double>(values[8])),
+                    typedArray<double,num_vector_classes>(values[9]),
+                    typedArray<double,num_vector_classes>(values[10]),
+                    typedArray<double,num_vector_classes>(values[11]),
+                    typedArray<double,num_vector_classes>(values[12]),
+                    typedArray<double,num_vector_classes>(values[13]),
+                    typedArray<double,num_vector_classes>(values[14]),
+                    typedArray<double,num_vector_classes>(values[15]),
+                    typedArray<double,num_vector_classes>(values[16])
+                ));
+            } else {
+                ICcontainer ics;
+                for (size_t offset = 0; offset < num_realisations; ++offset) {
+                    ics.push_back(State(
+                        import_helpers::round(typedArray<double,num_pop_classes>(values[0],num_realisations,offset)),
+                        import_helpers::round(typedArray<double,num_pop_classes>(values[1],num_realisations,offset)),
+                        import_helpers::round(typedArray<double,num_pop_classes>(values[2],num_realisations,offset)),
+                        import_helpers::round(typedArray<double,num_pop_classes>(values[3],num_realisations,offset)),
+                        import_helpers::round(typedArray<double,num_pop_classes>(values[4],num_realisations,offset)),
+                        asymp ? import_helpers::round(typedArray<double,num_pop_classes>(values[5],num_realisations,offset)) : std::array<int,num_pop_classes>{},
+                        import_helpers::round(typedScalar<double>(values[6],offset)),
+                        import_helpers::round(typedScalar<double>(values[7],offset)),
+                        import_helpers::round(typedScalar<double>(values[8],offset)),
+                        typedArray<double,num_vector_classes>(values[9],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(values[10],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(values[11],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(values[12],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(values[13],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(values[14],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(values[15],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(values[16],num_realisations,offset)
+                    ));
+                }
+                return ics;
+            }
+        };
+    }
+    ICcontainer loadICs(matlab::data::CellArray const& ics_matlab_cellarray, size_t num_realisations) {
+        using namespace import_helpers;
+        using std::vector;
+        using std::string;
+        using namespace matlab::data;
+        const matlab::data::CellArray& cells = ics_matlab_cellarray;
+        const size_t num_cells = cells.getNumberOfElements();
+        bool use_double = false;
+
+        vector<string> true_field_names_ordered;
+        bool asymp = false;
+        if (num_cells == 16) {
+            true_field_names_ordered = {
+                "S_H", "E_H", "I1_H",
+                "I2_H", "R_H", "S_A",
+                "E_A", "I_A", "P_V",
+                "S_V", "G_V", "E1_V",
+                "E2_V", "E3_V", "I_V", "area_coverage"
+            };
+        }
+        else if (num_cells == 17) {
+            true_field_names_ordered = {
+                "S_H", "E_H", "IS_H", "I1_H",
+                "I2_H", "R_H", "S_A",
+                "E_A", "I_A", "P_V",
+                "S_V", "G_V", "E1_V",
+                "E2_V", "E3_V", "I_V", "area_coverage"
+            };
+            asymp = true;
+        }
+        else {
+            throw std::string("Unreachable code reached");
+        }
+
+        ICcontainer::NumICs num_ICs = ICcontainer::NumICs::UNDECIDED;
+        for (size_t i=0; i < num_cells; i++) {
+            const Array& cell = cells[i];
+            ArrayType type = cell.getType();
+            if (!isIntCompatible(type)) {
+                throw std::string("ICs element " + std::to_string(i+1) + " is not an int or convertible to an int.");
+            }
+            string fieldname = true_field_names_ordered[i];
+            ArrayDimensions dims = cell.getDimensions();
+            if (dims[0] == num_realisations && num_ICs != ICcontainer::NumICs::ONE_ROW) {
+                num_ICs = ICcontainer::NumICs::ROW_PER_SAMPLE;
+            } else if (dims[0] == 1 && num_ICs != ICcontainer::NumICs::ROW_PER_SAMPLE) {
+                num_ICs = ICcontainer::NumICs::ONE_ROW;
+            } else {
+                throw std::string("Field ICs." + fieldname + " should either have one row or one row per realisation. All fields must also have the same number of rows");
+            }
+            switch (hash(fieldname)) {
+                case hash("S_H"):
+                case hash("E_H"):
+                case hash("IS_H"):
+                case hash("I1_H"):
+                case hash("I2_H"):
+                case hash("R_H"):
+                if (dims[1] > num_pop_classes) {
+                    throw std::string("Field ICs." + fieldname + " should have one column for each population class.");
+                }
+                break;
+                case hash("P_V"):
+                case hash("S_V"):
+                case hash("G_V"):
+                case hash("E1_V"):
+                case hash("E2_V"):
+                case hash("E3_V"):
+                case hash("I_V"):
+                case hash("area_coverage"):
+                if (dims[1] > num_vector_classes) {
+                    throw std::string("Field ICs." + fieldname + " should have one column for each vector class (i.e. 2).");
+                }
+                break;
+                default:
+                if (dims[1] != 1) {
+                    throw std::string("Field ICs." + fieldname + " should have one column");
+                }
+            }
+            if (type == ArrayType::DOUBLE) {use_double = true;}
+        }
+
+        if (num_ICs == ICcontainer::NumICs::ONE_ROW) {
+            if (use_double) {
+                return ICcontainer(State(
+                    import_helpers::round(typedArray<double,num_pop_classes>(cells[0])),
+                    import_helpers::round(typedArray<double,num_pop_classes>(cells[1])),
+                    asymp ? import_helpers::round(typedArray<double,num_pop_classes>(cells[2])) : std::array<int,num_pop_classes>{0},
+                    import_helpers::round(typedArray<double,num_pop_classes>(cells[2 + asymp])),
+                    import_helpers::round(typedArray<double,num_pop_classes>(cells[3 + asymp])),
+                    import_helpers::round(typedArray<double,num_pop_classes>(cells[4 + asymp])),
+                    import_helpers::round(typedScalar<double>(cells[5 + asymp])),
+                    import_helpers::round(typedScalar<double>(cells[6 + asymp])),
+                    import_helpers::round(typedScalar<double>(cells[7 + asymp])),
+                    typedArray<double,num_vector_classes>(cells[8 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[9 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[10 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[11 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[12 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[13 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[14 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[15 + asymp])
+                ));
+            } else {
+                return ICcontainer(State(
+                    typedArray<int,num_pop_classes>(cells[0]),
+                    typedArray<int,num_pop_classes>(cells[1]),
+                    asymp ? typedArray<int,num_pop_classes>(cells[2]) : std::array<int,num_pop_classes>{0},
+                    typedArray<int,num_pop_classes>(cells[2 + asymp]),
+                    typedArray<int,num_pop_classes>(cells[3 + asymp]),
+                    typedArray<int,num_pop_classes>(cells[4 + asymp]),
+                    typedScalar<int>(cells[5 + asymp]),
+                    typedScalar<int>(cells[6 + asymp]),
+                    typedScalar<int>(cells[7 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[8 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[9 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[10 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[11 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[12 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[13 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[14 + asymp]),
+                    typedArray<double,num_vector_classes>(cells[15 + asymp])
+                ));
+            }
+        } else {
+            if (use_double) {
+                ICcontainer ics;
+                for (size_t offset = 0; offset < num_realisations; ++offset) {
+                    ics.push_back(State(
+                        import_helpers::round(typedArray<double,num_pop_classes>(cells[0],num_realisations,offset)),
+                        import_helpers::round(typedArray<double,num_pop_classes>(cells[1],num_realisations,offset)),
+                        asymp ? import_helpers::round(typedArray<double,num_pop_classes>(cells[2],num_realisations,offset)) : std::array<int,num_pop_classes>{0},
+                        import_helpers::round(typedArray<double,num_pop_classes>(cells[2 + asymp],num_realisations,offset)),
+                        import_helpers::round(typedArray<double,num_pop_classes>(cells[3 + asymp],num_realisations,offset)),
+                        import_helpers::round(typedArray<double,num_pop_classes>(cells[4 + asymp],num_realisations,offset)),
+                        import_helpers::round(typedScalar<double>(cells[5 + asymp],offset)),
+                        import_helpers::round(typedScalar<double>(cells[6 + asymp],offset)),
+                        import_helpers::round(typedScalar<double>(cells[7 + asymp],offset)),
+                        typedArray<double,num_vector_classes>(cells[8 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[9 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[10 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[11 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[12 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[13 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[14 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[15 + asymp],num_realisations,offset)
+                    ));
+                }
+                return ics;
+            } else {
+                ICcontainer ics;
+                for (size_t offset = 0; offset < num_realisations; ++offset) {
+                    ics.push_back(State(
+                        typedArray<int,num_pop_classes>(cells[0],num_realisations,offset),
+                        typedArray<int,num_pop_classes>(cells[1],num_realisations,offset),
+                        asymp ? typedArray<int,num_pop_classes>(cells[2],num_realisations,offset) : std::array<int,num_pop_classes>{0},
+                        typedArray<int,num_pop_classes>(cells[2 + asymp],num_realisations,offset),
+                        typedArray<int,num_pop_classes>(cells[3 + asymp],num_realisations,offset),
+                        typedArray<int,num_pop_classes>(cells[4 + asymp],num_realisations,offset),
+                        typedScalar<int>(cells[5 + asymp],offset),
+                        typedScalar<int>(cells[6 + asymp],offset),
+                        typedScalar<int>(cells[7 + asymp],offset),
+                        typedArray<double,num_vector_classes>(cells[8 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[9 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[10 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[11 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[12 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[13 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[14 + asymp],num_realisations,offset),
+                        typedArray<double,num_vector_classes>(cells[15 + asymp],num_realisations,offset)
+                    ));
+                }
+                return ics;
+            }
+        }
+
+    }
+
+    CurrentParas findStartParas(
+        double start_time,
+        matlab::data::TypedArray<double> meff_array,
+        matlab::data::StructArray data_array,
+        matlab::data::StructArray paras_array,
+        matlab::data::StructArray strategy_array,
+        TimeTriggerList& time_triggers,
+        std::vector<std::shared_ptr<TimeTrigger>>& vc_triggers,
+        std::ostream& out_stream,
+        bool& fast_forward_after_no_infection
+    ) {
+        SafeStruct data_struct = data_array;
+        SafeStruct paras_struct = paras_array;
+        SafeStruct strategy_struct = strategy_array;
+
+        PopulationParas pop_paras(
+            import_helpers::round(import_helpers::typedScalar<double>(data_struct["N_H"])),
+            import_helpers::typedScalar<double>(paras_struct["k1"]),
+            import_helpers::typedScalar<double>(paras_struct["k2"]),
+            import_helpers::typedScalar<double>(paras_struct["k3"]),
+            import_helpers::typedScalar<double>(paras_struct["k4"]),
+            import_helpers::typedScalar<double>(paras_struct["k_A"]),
+            import_helpers::typedScalar<double>(paras_struct["f_H"]),
+            import_helpers::typedScalar<double>(paras_struct["f_A"])
+        );
+
+        PassiveParas passive_paras(
+            import_helpers::typedScalar<double>(paras_struct["d_steep"]),
+            import_helpers::typedScalar<double>(paras_struct["d_change"]),
+            import_helpers::typedScalar<double>(paras_struct["eta_H"]),
+            import_helpers::typedScalar<double>(paras_struct["gamma_H"]),
+            import_helpers::typedScalar<double>(paras_struct["eta_H_amp"]),
+            import_helpers::typedScalar<double>(paras_struct["gamma_H_amp"]),
+            import_helpers::typedScalar<double>(paras_struct["eta_H_lag"]),
+            import_helpers::typedScalar<double>(paras_struct["u"])
+        );
+
+        VectorControlParas vector_paras {
+            25, // VC_steep
+            0.35, // VC_change
+            {} // historical deployments
+        };
+
+        double meff = meff_array[0];
+
+        DynamicParas dynamic_paras(
+            meff,
+            import_helpers::typedScalar<double>(paras_struct["r"]),
+            import_helpers::typedScalar<double>(paras_struct["alpha"]),
+            import_helpers::typedScalar<double>(paras_struct["p_V"]),
+            import_helpers::typedScalar<double>(paras_struct["epsilon"]),
+            import_helpers::typedScalar<double>(paras_struct["sigma_V"]),
+            import_helpers::typedScalar<double>(paras_struct["mu_V"]),
+            import_helpers::typedScalar<double>(paras_struct["B_V"]),
+            import_helpers::typedScalar<double>(paras_struct["xi_V"]),
+            import_helpers::typedScalar<double>(paras_struct["p_survive"]),
+            import_helpers::typedScalar<double>(paras_struct["sigma_H"]),
+            import_helpers::typedScalar<double>(paras_struct["phi_H"]),
+            import_helpers::typedScalar<double>(paras_struct["omega_H"]),
+            import_helpers::typedScalar<double>(paras_struct["mu_H"]),
+            import_helpers::typedScalar<double>(paras_struct["mu_A"]),
+            import_helpers::typedScalar<double>(paras_struct["omega_IB"]),
+            import_helpers::typedScalar<double>(paras_struct["omega_IS"]),
+            import_helpers::typedScalar<double>(paras_struct["p_BS"]),
+            import_helpers::typedScalar<double>(paras_struct["theta"]),
+            import_helpers::typedScalar<double>(paras_struct["x"])
+        );
+
+        OverdispersionParas overdispersion_paras = ([&paras_struct]() {
+            if (paras_struct.contains("kappa_pass") && paras_struct.contains("kappa_act")) {
+                double kappa_pass = import_helpers::typedScalar<double>(paras_struct["kappa_pass"]);
+                double kappa_act = import_helpers::typedScalar<double>(paras_struct["kappa_act"]);
+                return OverdispersionParas::kappa(kappa_pass,kappa_act);
+            } else if (paras_struct.contains("disp_pass") && paras_struct.contains("disp_act")) {
+                double disp_pass = import_helpers::typedScalar<double>(paras_struct["disp_pass"]);
+                double disp_act = import_helpers::typedScalar<double>(paras_struct["disp_act"]);
+                return OverdispersionParas::rho(disp_pass,disp_act);
+            } else {
+                throw(std::string("Could not find kappa_pass and kappa_act or disp_pass and disp_act"));
+            }
+        })();
+
+        SamplingParas sampling_paras(
+            overdispersion_paras,
+            import_helpers::typedScalar<double>(data_struct["PopSizeYear"]),
+            import_helpers::typedScalar<double>(data_struct["PopGrowth"]),
+            import_helpers::typedScalar<double>(paras_struct["S1givenFP"])
+        );
+
+        double STyear = import_helpers::typedScalar<double>(strategy_struct["STyear"]);
+        bool screen_and_treat = false;
+        if ( STyear > 0) {
+            if (start_time >= STyear) {
+                #ifdef DEBUG_PRINT
+                    out_stream << "Starting with Screen and Treat ENABLED\n";
+                #endif
+
+                screen_and_treat = true;
+            } else {
+                #ifdef DEBUG_PRINT
+                    out_stream << "Starting with Screen and Treat DISABLED\n";
+                #endif
+
+                time_triggers.push_back(
+                    std::make_shared<TimeTrigger>(
+                        "Turn on Screen and Treat",
+                        STyear,Priority::ADJUST_PARAMS_PERMANENT, true,true,
+                        std::vector<std::shared_ptr<Condition>>{},
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::ScreenAndTreat>(true)
+                        }
+                    )
+                );
+            }
+        }
+
+        double last_msf_year = import_helpers::typedScalar<double>(paras_struct["Last_year"]);
+        double sensitivity, specificity;
+
+
+        // Set the specificity to 100% if not screen_and_treat
+        std::shared_ptr<Condition> spec_condition;
+        double historical_year_spec_100pct = import_helpers::typedScalar<double>(paras_struct["year_spec_100pct"]);
+        double strat_year_spec_100pct = 0;
+
+        if (strategy_struct.contains("NewSPECyear")) {
+            strat_year_spec_100pct = import_helpers::typedScalar<double>(strategy_struct["NewSPECyear"]);
+        }
+
+        // If at most one is nonzero, this is just equal to the value
+        double year_spec_100pct = historical_year_spec_100pct + strat_year_spec_100pct;
+
+        // If both are nonzero, use the minimum
+        if (historical_year_spec_100pct > 0 && strat_year_spec_100pct > 0) {
+            year_spec_100pct = std::min(historical_year_spec_100pct,strat_year_spec_100pct);
+        }
+
+
+        if (year_spec_100pct > 0 && start_time > year_spec_100pct && (STyear <= 0 || year_spec_100pct < STyear)) {
+            #ifdef DEBUG_PRINT
+                out_stream << "Starting with spec = 1\n";
+            #endif
+
+            specificity = 1;
+
+            if ( last_msf_year > 0 && start_time < last_msf_year) {
+                #ifdef DEBUG_PRINT
+                    out_stream << "Starting with MSF Sens\n";
+                #endif
+
+                sensitivity = import_helpers::typedScalar<double>(paras_struct["SensitivityMSF"]);
+                time_triggers.push_back(
+                    std::make_shared<TimeTrigger>(
+                        "Adjust Sens (Not spec) from MSF Values",
+                        last_msf_year+1,Priority::ADJUST_PARAMS_PERMANENT,true,true,
+                        std::vector<std::shared_ptr<Condition>>{},
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::SensAndSpec>(
+                                import_helpers::typedScalar<double>(paras_struct["Sensitivity"]),
+                                1
+                            )
+                        }
+                    )
+                );
+            } else {
+                #ifdef DEBUG_PRINT
+                    out_stream << "Starting with Non-MSF Sens\n";
+                #endif
+
+                sensitivity = import_helpers::typedScalar<double>(paras_struct["Sensitivity"]);
+            }
+
+        } else {
+            if (STyear == 0) {
+                spec_condition = std::make_shared<TrueCondition>();
+            } else {
+                spec_condition = std::make_shared<YearCondition>(ComparisonType::LESS_THAN,STyear);
+            }
+            time_triggers.push_back(
+                std::make_shared<TimeTrigger>(
+                    "Spec 100% (historical)",
+                    year_spec_100pct,Priority::ADJUST_PARAMS_PERMANENT, true, true,
+                    std::vector<std::shared_ptr<Condition>>{spec_condition},
+                    std::vector<std::shared_ptr<Effect>>{
+                        std::make_shared<Effects::SensAndSpec>(std::nullopt,1)
+                    }
+                )
+            );
+
+            if ( last_msf_year > 0 && start_time < last_msf_year) {
+                #ifdef DEBUG_PRINT
+                    out_stream << "Starting with MSF Sens and Spec\n";
+                #endif
+
+                sensitivity = import_helpers::typedScalar<double>(paras_struct["SensitivityMSF"]);
+                //specificity = import_helpers::typedScalar<double>(paras_struct["specificity"]) * import_helpers::typedScalar<double>(paras_struct["b_specificity"]);
+                specificity = import_helpers::typedScalar<double>(paras_struct["specificityMSF"]);
+                time_triggers.push_back(
+                    std::make_shared<TimeTrigger>(
+                        "Adjust Sens and Spec from MSF Values",
+                        last_msf_year+1,Priority::ADJUST_PARAMS_PERMANENT,true,true,
+                        std::vector<std::shared_ptr<Condition>>{},
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::SensAndSpec>(
+                                import_helpers::typedScalar<double>(paras_struct["Sensitivity"]),
+                                import_helpers::typedScalar<double>(paras_struct["specificity"])
+                            )
+                        }
+                    )
+                );
+            } else {
+                #ifdef DEBUG_PRINT
+                    out_stream << "Starting with Non-MSF Sens and Spec\n";
+                #endif
+
+                sensitivity = import_helpers::typedScalar<double>(paras_struct["Sensitivity"]);
+                specificity = import_helpers::typedScalar<double>(paras_struct["specificity"]);
+            }
+        }
+
+
+
+        ActiveScreenParas active_paras(
+            import_helpers::typedScalar<double>(strategy_struct["SensRDT"]),
+            import_helpers::typedScalar<double>(strategy_struct["SpecRDT"]),
+            import_helpers::typedScalar<double>(strategy_struct["SensLab"]),
+            import_helpers::typedScalar<double>(strategy_struct["SpecLab"]),
+            sensitivity,
+            specificity,
+            import_helpers::typedScalar<double>(paras_struct["Compliance"]),
+            screen_and_treat,
+            import_helpers::stringToBool(import_helpers::stringScalar(strategy_struct["LabTest"])),
+            import_helpers::typedScalar<double>(strategy_struct["RelativeSensLabAsymp"])
+        );
+
+        if (paras_struct.contains("reinvasion")) {
+            bool tsetse_reinvasion = import_helpers::typedScalar<double>(paras_struct["reinvasion"]) != 0;
+            if (tsetse_reinvasion) {
+                double reinvasion_size = import_helpers::typedScalar<double>(paras_struct["reinvasion_size"]);
+                double S_Vstar = dynamic_paras.mu_V * pop_paras.N_H / (dynamic_paras.alpha + dynamic_paras.mu_V);
+                double G_Vstar = dynamic_paras.alpha * pop_paras.N_H / (dynamic_paras.alpha + dynamic_paras.mu_V);
+                // throw(std::string("Not implemented coverage yet in reintroduction."));
+                time_triggers.push_back(std::make_shared<TimeTrigger>(
+                    "Tsetse reinvasion",
+                    import_helpers::typedScalar<double>(paras_struct["reinvasion_year"]),
+                    Priority::AFFECT_STATE, true, true,
+                    std::vector<std::shared_ptr<Condition>>{},
+                    std::vector<std::shared_ptr<Effect>>{
+                        std::make_shared<Effects::AddToState>(State(
+                            {},{},{},{},{},{},// Hosts
+                            {}, // P_V
+                            {reinvasion_size * S_Vstar,0}, // S_V
+                            {reinvasion_size * G_Vstar,0}, // G_V
+                            {},{},{},{},{} // E{1-3}_V, I_V, coverage
+                        ))
+                    }
+                ));
+            }
+
+        } else {
+            out_stream << std::string("Unable to read Paras.reinvasion. No reinvasion modelled.\n");
+        };
+
+        if (strategy_struct.contains("reimportation")) {
+
+            // If there is a reimportation, disable the fast-forwarding.
+            fast_forward_after_no_infection = false;
+
+            bool infection_reimportation = import_helpers::typedScalar<double>(strategy_struct["reimportation"]) != 0;
+            if (infection_reimportation) {
+                int reimportation_size = import_helpers::round(import_helpers::typedScalar<double>(strategy_struct["reimportation_size"]));
+                std::array<double,4> reimportation_pop_class_probs = import_helpers::typedArray<double,4>(strategy_struct["reimportation_pop_class_probs"]);
+                time_triggers.push_back(std::make_shared<TimeTrigger>(
+                    "Reimportation",
+                    import_helpers::typedScalar<double>(strategy_struct["reimportation_year"]),
+                    Priority::AFFECT_STATE, true, true,
+                    std::vector<std::shared_ptr<Condition>>{},
+                    std::vector<std::shared_ptr<Effect>>{
+                        std::make_shared<Effects::Reimportation>(
+                            reimportation_size,
+                            reimportation_pop_class_probs
+                        )
+                    }
+                ));
+            }
+
+        } else {
+            out_stream << std::string("Unable to read ProjStrat.reimportation. No reimportation modelled.\n");
+        };
+
+        bool fitted_targetdie = false;
+        if (paras_struct.contains("TargetDie_fitted")) {
+            fitted_targetdie = import_helpers::typedScalar<double>(paras_struct["TargetDie_fitted"]) != 0;
+            throw std::runtime_error("Fitted TargetDie isn't currently compatible with the code changes and the new VC strategy format (targetdie is specified per deployment)");
+        } else {
+            out_stream << std::string("Unable to read Paras.Targetdie_fitted. Using unfitted Targetdie.\n");
+        };
+
+        {
+
+            std::vector<double> paras_deployment_times = import_helpers::typedVector<double>(paras_struct["DeploymentTimes"]);
+            std::vector<double> paras_deployment_targetdies = import_helpers::typedVector<double>(paras_struct["TotalTargetDies"]);
+            std::vector<double> paras_deployment_area_coverages = import_helpers::typedVector<double>(paras_struct["DeploymentAreaCoverages"]);
+            std::vector<double> paras_deployment_infection_coverages = import_helpers::typedVector<double>(paras_struct["DeploymentInfectionCoverages"]);
+
+            if (paras_deployment_times.size() != paras_deployment_targetdies.size()) {
+                throw std::string("DATAVC.DeploymentTimes and DATAVC.TotalTargetDies are different sizes");
+            }
+            if (paras_deployment_times.size() != paras_deployment_area_coverages.size()) {
+                throw std::string("DATAVC.DeploymentTimes and DATAVC.DeploymentAreaCoverages are different sizes");
+            }
+            for (size_t i = 0; i < paras_deployment_times.size(); ++i) {
+                if (paras_deployment_times[i] > start_time) {
+                    vc_triggers.push_back(std::make_shared<TimeTrigger>(
+                        "VC (historic)",
+                        paras_deployment_times[i],
+                        Priority::AFFECT_STATE,true,false,
+                        std::vector<std::shared_ptr<Condition>>{},
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::VectorControlDeployment>(VectorControlDeploymentParas::VCDeploymentType::HISTORIC,paras_deployment_targetdies[i], 1, paras_deployment_area_coverages[i], paras_deployment_infection_coverages[i])
+                        }
+                    ));
+                } else {
+                    vector_paras.historical_VC.push_back(VectorControlDeploymentParas{paras_deployment_times[i],VectorControlDeploymentParas::VCDeploymentType::HISTORIC,paras_deployment_targetdies[i], 1, paras_deployment_area_coverages[i], paras_deployment_infection_coverages[i]});
+                }
+            }
+
+            std::vector<double> stratdef_deployment_times = import_helpers::typedVector<double>(strategy_struct["DeploymentTimes"]);
+            std::vector<double> stratdef_deployment_targetdies = import_helpers::typedVector<double>(strategy_struct["TotalTargetDies"]);
+            std::vector<double> stratdef_deployment_area_coverages = import_helpers::typedVector<double>(strategy_struct["DeploymentAreaCoverages"]);
+            std::vector<double> stratdef_deployment_infection_coverages = import_helpers::typedVector<double>(strategy_struct["DeploymentInfectionCoverages"]);
+
+            if (stratdef_deployment_times.size() != stratdef_deployment_targetdies.size()) {
+                throw std::string("ProjStrat.DeploymentTimes and ProjStrat.TotalTargetDies are different sizes");
+            }
+            if (stratdef_deployment_times.size() != stratdef_deployment_area_coverages.size()) {
+                throw std::string("ProjStrat.DeploymentTimes and ProjStrat.DeploymentAreaCoverages are different sizes");
+            }
+            if (stratdef_deployment_times.size() != stratdef_deployment_infection_coverages.size()) {
+                throw std::string("ProjStrat.DeploymentTimes and ProjStrat.DeploymentInfectionCoverages are different sizes");
+            }
+            for (size_t i = 0; i < stratdef_deployment_times.size(); ++i) {
+                if (stratdef_deployment_times[i] > start_time) {
+                    vc_triggers.push_back(std::make_shared<TimeTrigger>(
+                        "VC (fitted)",
+                        stratdef_deployment_times[i],
+                        Priority::AFFECT_STATE,true,false,
+                        std::vector<std::shared_ptr<Condition>>{},
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::VectorControlDeployment>(VectorControlDeploymentParas::VCDeploymentType::ACTIVE,stratdef_deployment_targetdies[i], 1, stratdef_deployment_area_coverages[i], stratdef_deployment_infection_coverages[i])
+                        }
+                    ));
+                } else {
+                    vector_paras.historical_VC.push_back(VectorControlDeploymentParas(stratdef_deployment_times[i],VectorControlDeploymentParas::VCDeploymentType::ACTIVE,stratdef_deployment_targetdies[i], 1, stratdef_deployment_area_coverages[i], stratdef_deployment_infection_coverages[i]));
+                }
+            }
+
+        }
+
+        time_triggers.insert(vc_triggers.begin(),vc_triggers.end());
+
+        double NoPSstart = import_helpers::typedScalar<double>(paras_struct["NoPSstart"]);
+        if (NoPSstart != 0) {
+            double NoPSend = import_helpers::typedScalar<double>(paras_struct["NoPSend"]);
+
+            // double u = import_helpers::typedScalar<double>(paras_struct["u"]);
+            // double gamma_H = import_helpers::typedScalar<double>(paras_struct["gamma_H"]);
+            // double death_rate = (1-u) * gamma_H;
+            if (start_time >= NoPSstart && start_time < NoPSend) {
+                passive_paras.eta_H_base = 0;
+                passive_paras.gamma_H_base = passive_paras.death_rate;
+                passive_paras.eta_H_amp = 0;
+                passive_paras.gamma_H_amp = 0;
+            } else {
+                time_triggers.push_back(std::make_shared<TimeTrigger>("NoPS start",NoPSstart,Priority::TEMPORARY_PARAM_PERIOD_START,true,true,std::vector<std::shared_ptr<Condition>>{},std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::PassiveSet>(0,passive_paras.death_rate,0,0)
+                }));
+            }
+
+            time_triggers.push_back(std::make_shared<TimeTrigger>("NoPS end",NoPSend,Priority::TEMPORARY_PARAM_PERIOD_END,true,true,std::vector<std::shared_ptr<Condition>>{},std::vector<std::shared_ptr<Effect>>{
+                std::make_shared<Effects::PassiveSet>(
+                    import_helpers::typedScalar<double>(paras_struct["eta_H"]),
+                    import_helpers::typedScalar<double>(paras_struct["gamma_H"]),
+                    import_helpers::typedScalar<double>(paras_struct["eta_H_amp"]),
+                    import_helpers::typedScalar<double>(paras_struct["gamma_H_amp"])
+                )
+            }));
+
+        }
+
+        double PPSstart = import_helpers::typedScalar<double>(paras_struct["PPSstart"]);
+        if (PPSstart != 0) {
+            double PPSend = import_helpers::typedScalar<double>(paras_struct["PPSend"]);
+            double gamma_H0 = import_helpers::typedScalar<double>(paras_struct["gamma_H0"]);
+
+            std::string PPSlevel_string = import_helpers::stringScalar(paras_struct["PPSlevel"]);
+
+            // enum class PPSLevel {
+            //     PreCATT,
+            //     PostCATT
+            // } PPSlevel;
+
+            double PPS_eta_value, PPS_gamma_value;
+
+            if (PPSlevel_string == "PreCATT") {
+                // PPSlevel = PPSLevel::PreCATT;
+                PPS_eta_value = 0;
+                PPS_gamma_value = gamma_H0;
+            } else if (PPSlevel_string == "PostCATT") {
+                // PPSlevel = PPSLevel::PostCATT;
+                PPS_eta_value = import_helpers::typedScalar<double>(paras_struct["eta_H"]);
+                PPS_gamma_value = import_helpers::typedScalar<double>(paras_struct["gamma_H"]);
+            } else if (PPSlevel_string == "fitted") {
+                double b_eta_H_PPS = import_helpers::typedScalar<double>(paras_struct["b_eta_H_PPS"]);
+                double b_gamma_H_PPS = import_helpers::typedScalar<double>(paras_struct["b_gamma_H_PPS"]);
+                double eta_H_pre_PPS = import_helpers::typedScalar<double>(paras_struct["eta_H_pre_PPS"]);
+                double gamma_H_pre_PPS = import_helpers::typedScalar<double>(paras_struct["gamma_H_pre_PPS"]);
+                PPS_eta_value = b_eta_H_PPS * eta_H_pre_PPS;
+                PPS_gamma_value = b_gamma_H_PPS * (gamma_H_pre_PPS - passive_paras.death_rate) + passive_paras.death_rate;
+            } else throw std::string("Unrecognised value for PPSlevel");
+
+            // switch (PPSlevel) {
+            //   case PPSLevel::PreCATT:
+            //     out_stream << "PreCATT";
+            //     PPS_eta_value = 0;
+            //     PPS_gamma_value = gamma_H0;
+            //     break;
+            //   case PPSLevel::PostCATT:
+            //     out_stream << "PostCATT";
+            //     PPS_eta_value = import_helpers::typedScalar<double>(paras_struct["eta_H"]);
+            //     PPS_gamma_value = import_helpers::typedScalar<double>(paras_struct["gamma_H"]);
+            //     break;
+            // }
+
+            if (start_time >= PPSstart && start_time < PPSend) {
+                passive_paras.eta_H_base = PPS_eta_value;
+                passive_paras.gamma_H_base = PPS_gamma_value;
+                passive_paras.eta_H_amp = 0;
+                passive_paras.gamma_H_amp = 0;
+            } else {
+                time_triggers.push_back(std::make_shared<TimeTrigger>("PPS start",PPSstart,Priority::TEMPORARY_PARAM_PERIOD_START,true,true,std::vector<std::shared_ptr<Condition>>{},std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::PassiveSet>(PPS_eta_value,PPS_gamma_value,0,0)
+                }));
+            }
+
+            time_triggers.push_back(std::make_shared<TimeTrigger>("PPS end",PPSend,Priority::TEMPORARY_PARAM_PERIOD_END,true,true,std::vector<std::shared_ptr<Condition>>{},std::vector<std::shared_ptr<Effect>>{
+                std::make_shared<Effects::PassiveSet>(
+                    import_helpers::typedScalar<double>(paras_struct["eta_H"]),
+                    import_helpers::typedScalar<double>(paras_struct["gamma_H"]),
+                    import_helpers::typedScalar<double>(paras_struct["eta_H_amp"]),
+                    import_helpers::typedScalar<double>(paras_struct["gamma_H_amp"])
+                )
+            }));
+        }
+
+        double d_rapid = import_helpers::typedScalar<double>(paras_struct["d_rapid"]);
+        double b_eta_H = import_helpers::typedScalar<double>(paras_struct["b_eta_H"]);
+        double b_gamma_H = import_helpers::typedScalar<double>(paras_struct["b_gamma_H"]);
+        double eta_H_pre_rapid = import_helpers::typedScalar<double>(paras_struct["eta_H_pre_rapid"]);
+        double gamma_H_pre_rapid = import_helpers::typedScalar<double>(paras_struct["gamma_H_pre_rapid"]);
+        double eta_H_post_rapid = eta_H_pre_rapid / b_eta_H;
+        double gamma_H_post_rapid = gamma_H_pre_rapid / b_gamma_H;
+        
+        if (!std::isinf(d_rapid)) {
+            
+            if (start_time >= d_rapid) {
+                passive_paras.eta_H_base = eta_H_post_rapid;
+                passive_paras.gamma_H_base = gamma_H_post_rapid;
+                passive_paras.eta_H_amp = 0;
+                passive_paras.gamma_H_amp = 0;
+            } else {
+                time_triggers.push_back(std::make_shared<TimeTrigger>("Rapid PS imp start", d_rapid, Priority::ADJUST_PARAMS_PERMANENT,true,true,std::vector<std::shared_ptr<Condition>>{},std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::PassiveSet>(eta_H_post_rapid,gamma_H_post_rapid,0,0)
+                }));
+            }
+        }
+
+        // double STyear = import_helpers::typedScalar<double>(strategy_struct["STyear"]);
+        double STincrease = import_helpers::typedScalar<double>(strategy_struct["STincrease"]);
+        if (STyear != 0 && STincrease != 0) {
+            if (d_rapid > STyear) {
+                throw std::string("d_rapid cannot be after STyear, because it is assumed in the code that the increase has already happened by the time of STyear. Make sure to change this if you want d_rapid after STyear");
+            }
+
+            double eta_H_ST = eta_H_post_rapid * (1 + STincrease);
+            double gamma_H_ST = (gamma_H_post_rapid - passive_paras.death_rate) * (1 + STincrease) + passive_paras.death_rate;
+
+            if (start_time >= STyear) {
+                passive_paras.eta_H_base = eta_H_ST;
+                passive_paras.gamma_H_base = gamma_H_ST;
+                passive_paras.eta_H_amp = 0;
+                passive_paras.gamma_H_amp = 0;
+            } else {
+                time_triggers.push_back(std::make_shared<TimeTrigger>("PS ST start",STyear,Priority::ADJUST_PARAMS_PERMANENT,true,true,std::vector<std::shared_ptr<Condition>>{},std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::PassiveSet>(eta_H_ST,gamma_H_ST,0,0)
+                }));
+            }
+        }
+
+        if (strategy_struct.contains("PSchangeYear") && strategy_struct.contains("PSchange")) {
+            double PSchange = import_helpers::typedScalar<double>(strategy_struct["PSchange"]);
+            double PSchangeYear = import_helpers::typedScalar<double>(strategy_struct["PSchangeYear"]);
+            if (PSchangeYear != 0) {
+                time_triggers.push_back(std::make_shared<TimeTrigger>(
+                    "PS change start",
+                    PSchangeYear,
+                    Priority::ADJUST_PARAMS_PERMANENT,true,true,
+                    std::vector<std::shared_ptr<Condition>>{},
+                    std::vector<std::shared_ptr<Effect>>{
+                        std::make_shared<Effects::PassiveScale>(1 + PSchange)
+                    }
+                ));
+            }
+        } else {
+            std::cout << "PSchange/PSchangeYear not found\n";
+        }
+
+        return CurrentParas {
+            pop_paras,
+            active_paras,
+            passive_paras,
+            vector_paras,
+            dynamic_paras,
+            sampling_paras
+        };
+    }
+
+
+    std::vector<std::shared_ptr<TimeTrigger>> makeScreeningTriggers(
+        matlab::data::StructArray const& data_matlab_array,
+        matlab::data::StructArray const& paras_matlab_array,
+        matlab::data::StructArray const& strat_matlab_array,
+        std::ostream& out_stream
+    ) {
+
+        SafeStruct data_matlab_struct = data_matlab_array;
+        SafeStruct strat_matlab_struct = strat_matlab_array;
+
+        std::vector<double> screeningTimes = import_helpers::typedVector<double>(data_matlab_struct["ModelScreeningTime"]);
+        std::vector<int> screeningNumbers = import_helpers::round(import_helpers::typedVector<double>(data_matlab_struct["ModelPeopleScreened"]));
+
+
+        if (screeningNumbers.size() != screeningTimes.size()) {
+            throw std::string("ModelScreeningTime and ModelPeopleScreened should be the same length.");
+        }
+
+        std::vector<double> newASTimes = import_helpers::typedVector<double>(strat_matlab_struct["NewASyear"]);
+        std::vector<std::string> newASStrats = import_helpers::stringVector(strat_matlab_struct["NewASstrat"]);
+
+        if (newASStrats.size() != newASTimes.size()) {
+            throw std::string("NewASyear and NewASstrat should be the same length.");
+            //throw std::string(std::to_string(newASStrats.size()));
+            //throw std::string(std::to_string(newASTimes.size()));
+        }
+
+        // Add an extra break at t=infinity so we don't dereference beyond the end of newASTimes
+        newASTimes.push_back(std::numeric_limits<double>::infinity());
+
+        std::vector<double>::iterator year_it = screeningTimes.begin();
+        std::vector<int>::iterator number_it = screeningNumbers.begin();
+
+        std::vector<double>::iterator newASyear_it = newASTimes.begin();
+        std::vector<std::string>::iterator newASstrat_it = newASStrats.begin();
+
+
+        ScreeningStrategy strategy = ScreeningStrategy::traditional;
+
+        std::vector<std::shared_ptr<TimeTrigger>> screeningTriggers {};
+
+        // multiple screening modes
+        for (;year_it < screeningTimes.end(); ++year_it, ++number_it) {
+
+            double year = *year_it;
+            int number_screened = *number_it;
+
+            double newASyear = *newASyear_it;
+
+
+            while (year > newASyear) {
+                std::string newStratString = *newASstrat_it;
+                ++newASstrat_it;
+                ++newASyear_it;
+                newASyear = *newASyear_it;
+
+                if (newStratString == "equal") {
+                    strategy = ScreeningStrategy::equal;
+                } else if (newStratString == "high") {
+                    strategy = ScreeningStrategy::high;
+                } else if (newStratString == "improved") {
+                    strategy = ScreeningStrategy::improved;
+                } else if (newStratString == "none") {
+                    strategy = ScreeningStrategy::none;
+                } else if (newStratString == "traditional") {
+                    strategy = ScreeningStrategy::traditional;
+                }
+            }
+
+            if (number_screened > 0) {
+                screeningTriggers.push_back(std::make_shared<TimeTrigger>(
+                    std::string("Active Screen [")+std::to_string(year)+"]",
+                    year, Priority::AFFECT_STATE, true, true,
+                    std::vector<std::shared_ptr<Condition>> {},
+                    std::vector<std::shared_ptr<Effect>> {
+                        std::make_shared<Effects::Screen>(number_screened,strategy)
+                    }
+                ));
+            }
+        }
+
+        return screeningTriggers;
+
+    }
+
+    void makeReactiveTriggers(
+        std::shared_ptr<TimeTriggerList> main_time_trigger_list,
+        std::shared_ptr<UnsampledCaseTriggerList> main_case_trigger_list,
+        std::shared_ptr<SampledCaseTriggerList> main_sampled_case_trigger_list,
+        matlab::data::StructArray const& data_matlab_array,
+        matlab::data::StructArray const& paras_matlab_array,
+        matlab::data::StructArray const& strat_matlab_array,
+        matlab::data::StructArray const& reactive_matlab_array,
+        std::vector<std::shared_ptr<TimeTrigger>> const& screening_triggers,
+        std::vector<std::shared_ptr<TimeTrigger>> const& vc_triggers,
+        const size_t num_realisations,
+        std::ostream& out_stream
+    ) {
+        SafeStruct data_matlab_struct = data_matlab_array;
+        SafeStruct paras_matlab_struct = paras_matlab_array;
+        SafeStruct strat_matlab_struct = strat_matlab_array;
+        SafeStruct reactive_matlab_struct = reactive_matlab_array;
+
+        std::vector<std::shared_ptr<TimeTrigger>> time_triggers{};
+        std::vector<std::shared_ptr<UnsampledCaseTrigger>> case_triggers{};
+        std::vector<std::shared_ptr<SampledCaseTrigger>> sampled_case_triggers{};
+
+        std::vector<int> previous_years = import_helpers::round(import_helpers::typedVector<double>(reactive_matlab_struct["PreviousCaseYears"]));
+        std::vector<int> previous_years_screening = import_helpers::round(import_helpers::typedVector<double>(reactive_matlab_struct["PreviousScreening"]));
+        std::vector<int> previous_years_unsampled_cases = import_helpers::round(import_helpers::typedVector<double>(reactive_matlab_struct["PreviousCases"]));
+        std::vector<int> previous_years_sampled_cases = import_helpers::round(import_helpers::typedVector<double>(reactive_matlab_struct["PreviousSampledCases"]));
+        if (previous_years.size() != previous_years_screening.size()) {
+            throw std::string("PreviousCaseYears and PreviousScreening should be the same length");
+        }
+        if (previous_years.size() * num_realisations != previous_years_unsampled_cases.size()) {
+            throw std::string("PreviousCaseYears and PreviousCases should be the same length");
+        }
+        if (previous_years.size() * num_realisations != previous_years_sampled_cases.size()) {
+            throw std::string("PreviousCaseYears and PreviousSampledCases should be the same length");
+        }
+
+        std::map<int,int> all_screens {};
+        std::map<int,bool> is_AS_scaleup {};
+        std::map<int,bool> is_AS_start {};
+
+        {
+            constexpr int scaleup_threshold = 10;
+
+            auto year_it = previous_years.begin();
+            auto num_it = previous_years_screening.begin();
+            for (;year_it < previous_years.end() && num_it < previous_years_screening.end(); ++year_it, ++num_it) {
+                all_screens[*year_it] = *num_it;
+            }
+
+
+            std::vector<double> screeningTimes = import_helpers::typedVector<double>(data_matlab_struct["ModelScreeningTime"]);
+            std::vector<int> screeningNumbers = import_helpers::round(import_helpers::typedVector<double>(data_matlab_struct["ModelPeopleScreened"]));
+
+            auto new_time_it = screeningTimes.begin();
+            auto new_num_it = screeningNumbers.begin();
+            for (;new_time_it < screeningTimes.end() && new_num_it < screeningNumbers.end(); ++new_time_it, ++new_num_it) {
+                int year = static_cast<int>(floor(*new_time_it));
+                all_screens[year] += *new_num_it;
+            }
+
+            for (auto const& [year, num_screened] : all_screens) {
+                is_AS_scaleup[year] = (num_screened >= all_screens[year - 1] + scaleup_threshold);
+                is_AS_start[year] = (num_screened > 0 && all_screens[year - 1] == 0);
+            }
+        }
+
+
+        double RyearVCstart;
+        double RyearVCstop;
+        double RyearAS;
+        double RyearPS;
+
+        if (reactive_matlab_struct.contains("RyearVCstart") && reactive_matlab_struct.contains("RyearVCstop")) {
+            RyearVCstart = import_helpers::typedScalar<double>(reactive_matlab_struct["RyearVCstart"]);
+            RyearVCstop = import_helpers::typedScalar<double>(reactive_matlab_struct["RyearVCstop"]);
+        } else if (reactive_matlab_struct.contains("RyearVC")) {
+            out_stream << "Could not find at least one of RyearVCstart, RyearVCstop. Falling back to RyearVC\n";
+            double RyearVC = import_helpers::typedScalar<double>(reactive_matlab_struct["RyearVC"]);
+            RyearVCstart = RyearVC;
+            RyearVCstop = RyearVC;
+        } else {
+            out_stream << "Could not find at least one of RyearVCstart, RyearVCstop, nor RyearVC. Falling back to Ryear\n";
+            double Ryear = import_helpers::typedScalar<double>(reactive_matlab_struct["Ryear"]);
+            RyearVCstart = Ryear;
+            RyearVCstop = Ryear;
+        }
+        if (reactive_matlab_struct.contains("RyearAS")) {
+            RyearAS = import_helpers::typedScalar<double>(reactive_matlab_struct["RyearAS"]);
+        } else {
+            out_stream << "Could not find RyearAS. Falling back to Ryear\n";
+            double Ryear = import_helpers::typedScalar<double>(reactive_matlab_struct["Ryear"]);
+            RyearAS = Ryear;
+        }
+
+        if (reactive_matlab_struct.contains("RyearPS")) {
+            RyearPS = import_helpers::typedScalar<double>(reactive_matlab_struct["RyearPS"]);
+        } else {
+            out_stream << "Could not find RyearPS. Falling back to Ryear\n";
+            double Ryear = import_helpers::typedScalar<double>(reactive_matlab_struct["Ryear"]);
+            RyearPS = Ryear;
+        }
+
+        double minAS = import_helpers::typedScalar<double>(reactive_matlab_struct["MinAS"]);
+        double minASafterScaleup = import_helpers::typedScalar<double>(reactive_matlab_struct["MinASAfterScaleup"]);
+
+        std::shared_ptr<YearCondition> after_RyearAS = std::make_shared<YearCondition>(ComparisonType::GREATER_THAN_OR_EQUAL,RyearAS);
+        std::shared_ptr<YearCondition> after_RyearVCstart_minus1 = std::make_shared<YearCondition>(ComparisonType::GREATER_THAN_OR_EQUAL,RyearVCstart-1);
+        std::shared_ptr<YearCondition> after_RyearVCstop = std::make_shared<YearCondition>(ComparisonType::GREATER_THAN_OR_EQUAL,RyearVCstop);
+
+        std::vector<std::shared_ptr<Condition>> VC_stop_conditions = {after_RyearVCstop};
+        std::vector<std::shared_ptr<Condition>> VC_start_checking_conditions = {after_RyearVCstart_minus1};
+        std::vector<std::shared_ptr<Condition>> AS_stop_conditions = {after_RyearAS};
+
+        // This is to make sure that AS cannot stop just after a scaleup
+        for (auto const& [year, is_scaleup] : is_AS_scaleup) {
+            if (is_scaleup) {
+                #ifdef DEBUG_PRINT
+                    out_stream << std::string("Year ") + std::to_string(year) + " is a scaleup.\r\n";
+                #endif
+                AS_stop_conditions.push_back(std::make_shared<OrCondition>(
+                    std::make_shared<YearCondition>(
+                        ComparisonType::LESS_THAN,year
+                    ),
+                    std::make_shared<YearCondition>(
+                        ComparisonType::GREATER_THAN_OR_EQUAL,year+minASafterScaleup
+                    )
+                ));
+            }
+        }
+        // or an AS start
+        for (auto const& [year, is_start] : is_AS_start) {
+            if (is_start) {
+                #ifdef DEBUG_PRINT
+                    out_stream << std::string("Year ") + std::to_string(year) + " is a start.\r\n";
+                #endif
+                AS_stop_conditions.push_back(std::make_shared<OrCondition>(
+                    std::make_shared<YearCondition>(
+                        ComparisonType::LESS_THAN,year
+                    ),
+                    std::make_shared<YearCondition>(
+                        ComparisonType::GREATER_THAN_OR_EQUAL,year+minAS
+                    )
+                ));
+            }
+        }
+
+        std::shared_ptr<Condition> VC_stop_condition = std::make_shared<AndCondition>(VC_stop_conditions);
+        std::shared_ptr<Condition> VC_start_checking_condition = std::make_shared<AndCondition>(VC_start_checking_conditions);
+        std::shared_ptr<Condition> AS_stop_condition = std::make_shared<AndCondition>(AS_stop_conditions);
+
+
+        #ifdef DEBUG_PRINT
+            out_stream << std::string("VC stop conditions: ") << VC_stop_condition->print() << "\n";
+        #endif
+
+        // If we have any true asymp cases, we want to count them in anything where we're counting cases
+        bool count_asymp = true;
+
+        std::string casedef_str = import_helpers::stringScalar(strat_matlab_struct["CaseDef"]);
+        if (casedef_str == "Parasitol" || casedef_str == "Serol") {
+            std::cerr << ("'Serol' and 'Parasitol' are deprecated. Please use 'IncFPs' and 'ExcFPs' respectively instead.");
+        }
+        bool count_falsepos;
+        if (casedef_str == "IncFPs" || casedef_str == "Serol") {
+            count_falsepos = true;
+        } else if (casedef_str == "ExcFPs" || casedef_str == "Parasitol") {
+            count_falsepos = false;
+        } else {
+            throw std::string("ProjStrat.CaseDef contains an invalid value");
+        }
+
+        // const SampledCaseDef all_confirmed_sampled_cases = SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos);
+        // const UnsampledCaseDef all_confirmed_unsampled_cases = UnsampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos);
+        // const SampledCaseDef confirmed_active_sampled_cases = SampledCaseDef::active_confirmed(count_asymp,true,true,count_falsepos);
+        // const UnsampledCaseDef confirmed_active_unsampled_cases = UnsampledCaseDef::active_confirmed(count_asymp,true,true,count_falsepos);
+        // const SampledCaseDef confirmed_passive_sampled_cases = SampledCaseDef::passive_confirmed(true,true);
+        // const UnsampledCaseDef confirmed_passive_unsampled_cases = UnsampledCaseDef::passive_confirmed(true,true);
+
+        #ifdef DEBUG_PRINT
+            out_stream << "Counting false positives: " << (count_falsepos ? "TRUE" : "False") << "\n";
+        #endif
+
+        // Reactive VC triggers
+
+        double num_RVC_years = round(import_helpers::typedScalar<double>(reactive_matlab_struct["ReactiveVC"]));
+
+        double targetdie = import_helpers::typedScalar<double>(reactive_matlab_struct["ReactiveTargetDie"]);
+        double targetfreq = import_helpers::typedScalar<double>(reactive_matlab_struct["ReactiveTargetFreq"]);
+        double infection_coverage = import_helpers::typedScalar<double>(reactive_matlab_struct["ReactiveInfectionCoverage"]);
+        double area_coverage = import_helpers::typedScalar<double>(reactive_matlab_struct["ReactiveAreaCoverage"]);
+
+        std::string RVCtiming = import_helpers::stringScalar(reactive_matlab_struct["RVCtiming"]);
+        bool dependent_RVC;
+        bool multi_RVC = false;
+        if (RVCtiming == "independent") {
+            dependent_RVC = false;
+        } else {
+            dependent_RVC = true;
+            if (RVCtiming.find("multiRVC") != std::string::npos) {
+                multi_RVC = true;
+                std::cerr << "Warning: MutliRVC is only currently partially implemented. Currently, multiple RVC deployments will be recorded, but only the last one to be executed will actually have an effect. For the current Uganda runs this is actually desired behaviour, but long-term this is bad.\n";
+            }
+        }
+
+        std::shared_ptr<SampledCaseTrigger> reactive_VC_detect_trigger = std::make_shared<SampledCaseTrigger>();
+        std::shared_ptr<SampledCaseTrigger> reactive_VC_extend_trigger = std::make_shared<SampledCaseTrigger>();
+
+
+        std::shared_ptr<TimeTrigger> reactive_VC_trigger = std::make_shared<TimeTrigger>(
+            "Reactive VC",
+            SpecialTime::never(),Priority::AFFECT_STATE,false,false,
+            std::vector<std::shared_ptr<Condition>>{},
+            std::vector<std::shared_ptr<Effect>>{
+                std::make_shared<Effects::VectorControlDeployment>(VectorControlDeploymentParas::VCDeploymentType::REACTIVE,targetdie,1,area_coverage,infection_coverage)
+            }
+        );
+        std::vector<std::shared_ptr<Condition>> VC_triggers_are_deactivated_conditions {};
+        for (auto vc_trigger : vc_triggers) {
+            VC_triggers_are_deactivated_conditions.push_back(std::make_shared<NotCondition>(std::make_shared<TriggerActiveCondition>(vc_trigger)));
+        }
+        auto vc_stopped_condition = std::make_shared<AndCondition>(VC_triggers_are_deactivated_conditions);
+
+        if (!dependent_RVC) {
+            reactive_VC_trigger->effects.push_back(std::make_shared<Effects::TriggerActivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_VC_extend_trigger}));
+            reactive_VC_trigger->effects.push_back(std::make_shared<Effects::TriggerDeactivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_VC_detect_trigger}));
+        }
+        time_triggers.push_back(reactive_VC_trigger);
+
+        std::shared_ptr<TimeTrigger> reactive_VC_end_trigger = std::make_shared<TimeTrigger>(
+            "End Reactive VC",
+            SpecialTime::never(),Priority::PRE_ACTIVATE_TRIGGERS,false,true,
+            std::vector<std::shared_ptr<Condition>>{
+                // std::make_shared<CasesCondition>(YearList::last_year(),ComparisonType::EQUAL,0,count_falsepos,count_unconfirmed,previous_years,previous_years_cases,num_realisations)
+            },
+            std::vector<std::shared_ptr<Effect>>{
+                std::make_shared<Effects::TriggerDeactivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_VC_trigger})
+            }
+        );
+        if (!dependent_RVC) {
+            reactive_VC_end_trigger->effects.push_back(std::make_shared<Effects::TriggerActivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_VC_detect_trigger}));
+            reactive_VC_end_trigger->effects.push_back(std::make_shared<Effects::TriggerDeactivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_VC_extend_trigger}));
+        }
+        time_triggers.push_back(reactive_VC_end_trigger);
+
+        std::vector<std::shared_ptr<Effect>> reactive_VC_start_effects;
+
+        out_stream << (multi_RVC ? "multi_RVC is ON\n" : "multi_RVC is OFF\n");
+        out_stream << (dependent_RVC ? "dependent_RVC is ON\n" : "dependent_RVC is OFF\n");
+
+        if (dependent_RVC && multi_RVC) {
+            reactive_VC_start_effects = {std::make_shared<Effects::SaveRVC>()};
+        } else {
+            reactive_VC_start_effects = {
+                std::make_shared<Effects::SaveRVC>(),
+                std::make_shared<Effects::TriggerActivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_VC_trigger}),
+                std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_VC_trigger,SpecialTime::periodic(1/targetfreq,1,num_RVC_years+1),true,true),
+                std::make_shared<Effects::TriggerActivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_VC_end_trigger}),
+                std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_VC_end_trigger,std::vector<double>{num_RVC_years+1},true,true)
+            };
+        }
+
+        if (!dependent_RVC) {
+            int num_cases_RVC_trigger = import_helpers::round(import_helpers::typedScalar<double>(reactive_matlab_struct["num_cases_RVC_trigger"]));
+            int num_years_RVC_trigger = import_helpers::round(import_helpers::typedScalar<double>(reactive_matlab_struct["num_years_RVC_trigger"]));
+            //size_t num_cases_RVC_trigger = 2;
+            //size_t num_years_RVC_trigger = 2;
+            if (num_cases_RVC_trigger <= 0) {
+                throw std::string("num_cases_RVC_trigger (or first value of RVCtiming) must be positive (otherwise RVC would always trigger)");
+            }
+            if (num_years_RVC_trigger == 0) {
+                out_stream << "Warning: num_years_RVC_trigger (or second value of RVCtiming) is zero. This means RVC will never trigger.\n";
+            }
+            if (num_years_RVC_trigger < 0) {
+                throw std::string("num_years_RVC_trigger (or second value of RVCtiming) must be non-negative");
+            }
+
+
+            // A list containing numbers representing the last num_years_RVC_trigger years
+            // [ 1-num_years_RVC_trigger : 0 ] in MATLAB terms
+            YearList list_years_RVC_trigger = YearList::relative().append_range_reverse(0,num_years_RVC_trigger); // SampledCaseTriggers are executed at the end of the year
+
+            // If a case is detected, set the VC start and end triggers to next year and next year + num_RVC_years respectively and
+            *reactive_VC_detect_trigger = CaseTrigger(
+                "Reactive VC detector",
+                SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),
+                false, // run multiple times if multiple cases are found
+                Priority::ACTIVATE_TRIGGERS,false,false, // active, run_once
+
+                std::vector<std::shared_ptr<Condition>>{
+                    // Check whether there are enough cases in the last few years
+                    std::make_shared<SampledCasesCondition>(
+                        list_years_RVC_trigger,
+                        ComparisonType::GREATER_THAN_OR_EQUAL,num_cases_RVC_trigger,
+                        SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),previous_years,previous_years_sampled_cases,num_realisations
+                    )
+                },
+                (num_RVC_years > 0 ? // If RVC is 0 then do nothing  // What does the algorithm do when case reporting is 1 2 0 1 0?
+                    reactive_VC_start_effects
+                :
+                    std::vector<std::shared_ptr<Effect>>{}
+                )
+            );
+            reactive_VC_detect_trigger->conditions.push_back(vc_stopped_condition);
+
+            // if (num_RVC_years > 1) {
+            //     std::cerr << "!! Warning !! Reactive VC events will be recorded wrong. THe current event is only a temporary version awaiting the upcoming VC overhaul\n";
+            // }
+
+            *reactive_VC_extend_trigger = CaseTrigger(
+                "Reactive VC extender",
+                SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),
+                false, // run multiple times if multiple cases are found
+                Priority::ACTIVATE_TRIGGERS,false,false, // active, run_once
+
+                std::vector<std::shared_ptr<Condition>>{},
+                std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::SaveRVC>(RVCEvent::RVCEventType::RVC_EXTEND),
+                    std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_VC_trigger,SpecialTime::periodic(1/targetfreq,std::numeric_limits<double>::quiet_NaN(),num_RVC_years+1),true,true),
+                    std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_VC_end_trigger,std::vector<double>{num_RVC_years+1},true,true)
+                }
+            );
+
+            sampled_case_triggers.push_back(reactive_VC_detect_trigger);
+            sampled_case_triggers.push_back(reactive_VC_extend_trigger);
+        }
+
+
+
+
+        // Reactive AS triggers
+
+        size_t num_RAS_years = import_helpers::round(import_helpers::typedScalar<double>(reactive_matlab_struct["ReactiveAS"]));
+        bool y5_RS_present;
+        if (reactive_matlab_struct.contains("Y5RS")) {
+            y5_RS_present = import_helpers::stringToBool(import_helpers::stringScalar(reactive_matlab_struct["Y5RS"]));
+        } else {
+            printf("Could not find Y5RS");
+            y5_RS_present = false;
+        }
+
+        // if ~y5_RS_present:
+        //   RAS_years = [1:num_RAS_years]
+        // else:
+        //   RAS_years = [1:num_RAS_years (num_RAS_years + 2)]
+
+        std::vector<double> RAS_years(num_RAS_years + static_cast<size_t>(y5_RS_present));
+        std::iota(RAS_years.begin(),RAS_years.begin()+num_RAS_years,1);
+        if (y5_RS_present) RAS_years.back() = static_cast<double>(num_RAS_years + 2);
+
+
+
+
+        std::vector<int> reactiveScreeningNumSizes = import_helpers::round(import_helpers::typedVector<double>(reactive_matlab_struct["ReactiveASnumSize"]));
+        std::vector<double> reactiveScreeningNumYears = import_helpers::typedVector<double>(reactive_matlab_struct["ReactiveASnumYear"]);
+        if (reactiveScreeningNumSizes.size() != reactiveScreeningNumYears.size()) {
+            throw std::string("ReactiveASnumSize and ReactiveASnumYear are different sizes");
+        }
+
+        std::vector<std::string> reactiveStratStrings = import_helpers::stringVector(reactive_matlab_struct["ReactiveASstratStrat"]);
+        std::vector<double> reactiveStratYears = import_helpers::typedVector<double>(reactive_matlab_struct["ReactiveASstratYear"]);
+        if (reactiveStratStrings.size() != reactiveStratYears.size()) {
+            throw std::string("ReactiveASstratStrat and ReactiveASstratYear are different sizes");
+        }
+
+        std::vector<ScreeningStrategy> reactiveStrategies;
+        std::transform(
+            reactiveStratStrings.begin(),
+            reactiveStratStrings.end(),
+            std::back_inserter(reactiveStrategies),
+            [] (std::string const& reactiveStratString) {
+                if (reactiveStratString == "equal") {
+                    return ScreeningStrategy::equal;
+                } else if (reactiveStratString == "high") {
+                    return ScreeningStrategy::high;
+                } else if (reactiveStratString == "improved") {
+                    return ScreeningStrategy::improved;
+                } else if (reactiveStratString == "none") {
+                    return ScreeningStrategy::none;
+                } else if (reactiveStratString == "traditional") {
+                    return ScreeningStrategy::traditional;
+                } else {
+                    throw std::string("Could not read ReactiveASstrat as a valid strategy");
+                }
+            }
+        );
+
+
+
+        std::vector<int> oneoffScreeningNumSizes = import_helpers::round(import_helpers::typedVector<double>(reactive_matlab_struct["OneoffASnumSize"]));
+        std::vector<double> oneoffScreeningNumYears = import_helpers::typedVector<double>(reactive_matlab_struct["OneoffASnumYear"]);
+        if (oneoffScreeningNumSizes.size() != oneoffScreeningNumYears.size()) {
+            throw std::string("OneoffASnumSize and OneoffASnumYear are different sizes");
+        }
+
+        std::vector<std::string> oneoffStratStrings = import_helpers::stringVector(reactive_matlab_struct["OneoffASstratStrat"]);
+        std::vector<double> oneoffStratYears = import_helpers::typedVector<double>(reactive_matlab_struct["OneoffASstratYear"]);
+        if (oneoffStratStrings.size() != oneoffStratYears.size()) {
+            throw std::string("OneoffASstratStrat and OneoffASstratYear are different sizes");
+        }
+
+        std::vector<ScreeningStrategy> oneoffStrategies;
+        std::transform(
+            oneoffStratStrings.begin(),
+            oneoffStratStrings.end(),
+            std::back_inserter(oneoffStrategies),
+            [] (std::string const& oneoffStratString) {
+                if (oneoffStratString == "equal") {
+                    return ScreeningStrategy::equal;
+                } else if (oneoffStratString == "high") {
+                    return ScreeningStrategy::high;
+                } else if (oneoffStratString == "improved") {
+                    return ScreeningStrategy::improved;
+                } else if (oneoffStratString == "none") {
+                    return ScreeningStrategy::none;
+                } else if (oneoffStratString == "traditional") {
+                    return ScreeningStrategy::traditional;
+                } else {
+                    throw std::string("Could not read OneoffASstrat as a valid strategy");
+                }
+            }
+        );
+
+
+        double popgrowth_base = import_helpers::typedScalar<double>(data_matlab_struct["PopGrowth"]);
+        double popgrowth_year = import_helpers::typedScalar<double>(data_matlab_struct["PopSizeYear"]);
+
+        std::function<int(double)> reactive_num_function = ([popgrowth_base,popgrowth_year,reactiveScreeningNumYears,reactiveScreeningNumSizes](double current_time) -> int {
+            auto rev_iterator_to_year = std::find_if(
+                reactiveScreeningNumYears.rbegin(),
+                reactiveScreeningNumYears.rend(),
+                [&current_time] (double const& screeningnum_year) {
+                    return screeningnum_year <= current_time;
+                }
+            );
+            if (rev_iterator_to_year == reactiveScreeningNumYears.rend()) {
+                throw std::string("Trying to calculate reactive screening number too early");
+            }
+            auto distance_from_end = std::distance(reactiveScreeningNumYears.rbegin(),rev_iterator_to_year);
+            int reactiveScreeningNum = *(reactiveScreeningNumSizes.rbegin() + distance_from_end);
+
+            return import_helpers::round(reactiveScreeningNum * pow(popgrowth_base,popgrowth_year-current_time));
+        });
+
+        std::function<ScreeningStrategy(double)> reactive_strat_function = ([reactiveStratYears,reactiveStrategies](double current_time) -> ScreeningStrategy {
+            auto rev_iterator_to_year = std::find_if(
+                reactiveStratYears.rbegin(),
+                reactiveStratYears.rend(),
+                [&current_time] (double const& screeningnum_year) {
+                    return screeningnum_year <= current_time;
+                }
+            );
+            if (rev_iterator_to_year == reactiveStratYears.rend()) {
+                throw std::string("Trying to calculate reactive screening strat too early");
+            }
+            auto distance_from_end = std::distance(reactiveStratYears.rbegin(),rev_iterator_to_year);
+            ScreeningStrategy reactiveScreeningStrat = *(reactiveStrategies.rbegin() + distance_from_end);
+
+            return reactiveScreeningStrat;
+        });
+
+        std::function<int(double)> oneoff_num_function = ([popgrowth_base,popgrowth_year,oneoffScreeningNumYears,oneoffScreeningNumSizes](double current_time) -> int {
+            auto rev_iterator_to_year = std::find_if(
+                oneoffScreeningNumYears.rbegin(),
+                oneoffScreeningNumYears.rend(),
+                [&current_time] (double const& screeningnum_year) {
+                    return screeningnum_year <= current_time;
+                }
+            );
+            if (rev_iterator_to_year == oneoffScreeningNumYears.rend()) {
+                throw std::string("Trying to calculate oneoff screening number too early");
+            }
+            auto distance_from_end = std::distance(oneoffScreeningNumYears.rbegin(),rev_iterator_to_year);
+            int reactiveScreeningNum = *(oneoffScreeningNumSizes.rbegin() + distance_from_end);
+
+            return import_helpers::round(reactiveScreeningNum * pow(popgrowth_base,popgrowth_year-current_time));
+        });
+
+        std::function<ScreeningStrategy(double)> oneoff_strat_function = ([oneoffStratYears,oneoffStrategies](double current_time) -> ScreeningStrategy {
+            auto rev_iterator_to_year = std::find_if(
+                oneoffStratYears.rbegin(),
+                oneoffStratYears.rend(),
+                [&current_time] (double const& screeningnum_year) {
+                    return screeningnum_year <= current_time;
+                }
+            );
+            if (rev_iterator_to_year == oneoffStratYears.rend()) {
+                throw std::string("Trying to calculate oneoff screening strat too early");
+            }
+            auto distance_from_end = std::distance(oneoffStratYears.rbegin(),rev_iterator_to_year);
+            ScreeningStrategy reactiveScreeningStrat = *(oneoffStrategies.rbegin() + distance_from_end);
+
+            return reactiveScreeningStrat;
+        });
+
+        bool multi_os = import_helpers::stringToBool(import_helpers::stringScalar(reactive_matlab_struct["MultiOS"]));
+
+        if (multi_RVC && !multi_os) {
+            throw std::string("Can't have multiRVC without MultiOS");
+        }
+
+        if (
+            // If there are multiple OneoffScreening sizes, check if there are a mix of zero and nonzero elements
+            oneoffScreeningNumSizes.size() != 1 &&
+            !std::all_of(oneoffScreeningNumSizes.begin(),oneoffScreeningNumSizes.end(),[](int size){return size == 0;}) &&
+            !std::all_of(oneoffScreeningNumSizes.begin(),oneoffScreeningNumSizes.end(),[](int size){return size > 0;})
+        ) {
+            throw std::string("The code cannot currently support switching one-off screening on and off at various time points. This would require some modereately significant changes to C++ code.");
+        }
+
+        bool one_off_screen = oneoffScreeningNumSizes[0] > 0;
+
+
+        std::shared_ptr<SampledCaseTrigger> reactive_AS_detect_trigger = std::make_shared<SampledCaseTrigger>(
+            "Reactive AS detector",
+            SampledCaseDef::passive_confirmed(true,true),
+            multi_os, // run multiple times if multiple cases are found. This should be true iff multi_os is true
+            Priority::PRE_ACTIVATE_TRIGGERS,false,(!multi_os && !one_off_screen), // active, run_once
+            std::vector<std::shared_ptr<Condition>>{},
+            std::vector<std::shared_ptr<Effect>>{} // These will be filled in later
+        );
+
+        // This is not directly in a trigger because when it should run depends on whether we're doing OS
+        // This is the set of effects to start the whole reactive machinery, so if you're not doing OS
+        // then you want it to run as soon as you find a case, if you are doing OS then you want it to run
+        // if you find a case in your one-off screen
+        std::vector<std::shared_ptr<Effect>> reactive_AS_screen_start_effects = {};
+
+        // This is a yucky hack but it'll do to not have to move stuff around and make sure I don't rbeak anything. This is so that the OneOff screening works right - Sam 20251119
+        std::shared_ptr<TimeTrigger> reactive_AS_screen_trigger_only_defined_if_not_multi_os = nullptr;
+
+        if (multi_os) {
+            reactive_AS_screen_start_effects = std::vector<std::shared_ptr<Effect>>{
+                std::make_shared<Effects::TriggerAddEffect>(main_time_trigger_list,main_case_trigger_list,main_sampled_case_trigger_list, [=](
+                    ModelState const& model_state,
+                    ModelAggregates const& model_aggregates,
+                    TimeTriggerList & target_time_trigger_list,
+                    UnsampledCaseTriggerList const& target_case_trigger_list,
+                    SampledCaseTriggerList const& sampled_case_trigger_list
+                ) {
+                    std::vector<double> screen_years = RAS_years;
+                    for (double& t : screen_years) {
+                        t += model_state.time;
+                    }
+
+                    // This is so we can check that the cases found in the oneoff screen passed through the sampling process.
+                    // It's a very imperfect process, we just check there was at least one sampled active case, but this is a limitation of the current sampling paradigm.
+                    int year_of_os = model_state.year;
+                    std::shared_ptr<Condition> oneoff_case_survived_sampling = std::make_shared<SampledCasesCondition>(YearList::absolute(year_of_os),ComparisonType::GREATER_THAN,0,SampledCaseDef::active_confirmed(count_asymp,true,true,count_falsepos));
+
+                    std::shared_ptr<UnsampledCaseTriggerList> reactive_effect_triggerlist = std::make_shared<UnsampledCaseTriggerList>();
+
+                    std::shared_ptr<TimeTrigger> reactive_AS_screen_trigger = std::make_shared<TimeTrigger>(
+                        "Reactive Screen (MultiOS)",
+                        screen_years,Priority::AFFECT_STATE,true,false,
+                        std::vector<std::shared_ptr<Condition>>{
+                            oneoff_case_survived_sampling
+                        },
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::CaseTriggerScope>(std::vector<std::shared_ptr<Effect>>{ // More complicated compared to "Reactive Screen" because of needing list of triggers (rather than just one) for multi villages screening
+                                std::make_shared<Effects::Screen>(
+                                    reactive_num_function,
+                                    reactive_strat_function
+                                )
+                            },reactive_effect_triggerlist)
+                        }
+                    );
+
+                    // Get the normalised screen extend years by making them start at 0
+                    std::vector<double> screen_extend_years = screen_years;
+                    double first_year = screen_extend_years[0];
+                    for (double& t : screen_extend_years) {
+                        t = t - first_year;
+                    }
+
+
+
+                    std::shared_ptr<TimeTrigger> reactive_AS_extend_trigger_executor = std::make_shared<TimeTrigger>(
+                        "Reactive AS extender (MultiOS) executor",
+                        SpecialTime::never(),
+                        Priority::PRE_ACTIVATE_TRIGGERS,false,false, // active, run_once
+
+                        std::vector<std::shared_ptr<Condition>>{
+                            std::make_shared<SampledCasesCondition>(YearList::last_year(),ComparisonType::GREATER_THAN,0,SampledCaseDef::active_confirmed(count_asymp,true,true,count_falsepos))
+                        },
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_AS_screen_trigger,screen_extend_years,true,true)
+                        }
+                    );
+
+                    std::shared_ptr<UnsampledCaseTrigger> reactive_AS_extend_trigger_activator = std::make_shared<UnsampledCaseTrigger>(
+                        "Reactive AS extender (MultiOS) activator",
+                        UnsampledCaseDef::active_confirmed(count_asymp,true,true,count_falsepos),
+                        false, // run multiple times if multiple cases are found
+                        Priority::PRE_ACTIVATE_TRIGGERS,true,false, // active, run_once
+
+                        std::vector<std::shared_ptr<Condition>>{},
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::TriggerActivateEffect>(reactive_AS_extend_trigger_executor),
+                            std::make_shared<Effects::TimeTriggerMoveEffect>(Effects::TimeTriggerMoveEffect(reactive_AS_extend_trigger_executor,{1},true,true))
+                        }
+                    );
+
+                    if (dependent_RVC && multi_RVC) {
+                        std::shared_ptr<TimeTrigger> reactive_VC_trigger_multiRVC = std::make_shared<TimeTrigger>(
+                            "Reactive VC (MultiRVC)",
+                            SpecialTime::periodic(1/targetfreq,model_state.year+1,model_state.year+1+num_RVC_years),Priority::AFFECT_STATE,true,false,
+                            std::vector<std::shared_ptr<Condition>>{
+                                oneoff_case_survived_sampling
+                                // std::make_shared<CasesCondition>(YearList::last_year(),ComparisonType::GREATER_THAN,0,count_falsepos,count_unconfirmed,previous_years,previous_years_cases,num_realisations)
+                            },
+                            std::vector<std::shared_ptr<Effect>>{
+                                std::make_shared<Effects::VectorControlDeployment>(VectorControlDeploymentParas::VCDeploymentType::REACTIVE_MULTI,targetdie,1,area_coverage,infection_coverage)
+                            }
+                        );
+
+                        reactive_AS_extend_trigger_executor->effects.push_back(
+                            std::make_shared<Effects::TimeTriggerMoveEffect>(
+                                reactive_VC_trigger_multiRVC,
+                                SpecialTime::periodic(1/targetfreq,std::numeric_limits<double>::quiet_NaN(),num_RVC_years+1),
+                                true,
+                                true
+                            )
+                        );
+                        reactive_AS_extend_trigger_activator->effects.push_back(
+                            std::make_shared<Effects::SaveRVC>(RVCEvent::RVCEventType::RVC_EXTEND)
+                        );
+
+                        target_time_trigger_list.push_back(reactive_VC_trigger_multiRVC);
+                    }
+
+                    reactive_effect_triggerlist->push_back(reactive_AS_extend_trigger_activator);
+                    target_time_trigger_list.push_back(reactive_AS_extend_trigger_executor);
+                    target_time_trigger_list.push_back(reactive_AS_screen_trigger);
+                })
+            };
+        } else if (RAS_years.size() > 0) { // Only add the triggers if there are any RAS years
+
+            std::shared_ptr<TimeTrigger> reactive_AS_screen_trigger = std::make_shared<TimeTrigger>(
+                "Reactive Screen",
+                SpecialTime::never(),Priority::AFFECT_STATE,false,false,
+                // This trigger will be moved to the appropriate times in reactive_AS_screen_start_effects and also by reactive_AS_extend_trigger)
+                // e.g. a case detection may move it to (relative) years [1 2 3 5]
+                std::vector<std::shared_ptr<Condition>>{},
+                std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::Screen>(
+                        reactive_num_function,
+                        reactive_strat_function
+                    )
+                }
+            );
+
+            reactive_AS_screen_trigger_only_defined_if_not_multi_os = reactive_AS_screen_trigger;
+
+            std::shared_ptr<TimeTrigger> reactive_AS_wrap_up_trigger = std::make_shared<TimeTrigger>(
+                "Reactive AS cleanup",
+                SpecialTime::never(),Priority::PRE_ACTIVATE_TRIGGERS,false,false,
+                std::vector<std::shared_ptr<Condition>>{},
+                std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::TriggerActivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_AS_detect_trigger})
+                }
+            );
+
+            // This trigger is activated when RS starts and deactivated when it finishes
+            std::shared_ptr<SampledCaseTrigger> reactive_AS_extend_trigger = std::make_shared<SampledCaseTrigger>(
+                "Reactive AS extension detector",
+                SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),
+                false, // run multiple times if multiple cases are found
+                Priority::PRE_ACTIVATE_TRIGGERS,false,false, // active, run_once
+
+                std::vector<std::shared_ptr<Condition>>{},
+                std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_AS_screen_trigger,RAS_years,true,true),
+                    std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_AS_wrap_up_trigger,std::vector<double>{RAS_years.back()+1},true,true)
+                }
+            );
+
+            if (dependent_RVC && num_RVC_years > 0) {
+
+                std::vector<std::shared_ptr<Effect>> dependent_RVC_extend_effects {};
+
+                // Make the AS extender extend VC too. This should work even if VC has already ceased for being sooner - it will extend the trigger as if it had been running through that whole time
+                dependent_RVC_extend_effects.push_back(std::make_shared<Effects::TimeTriggerMoveEffect>(
+                    reactive_VC_trigger,
+                    SpecialTime::periodic(1/targetfreq,std::numeric_limits<double>::quiet_NaN(),num_RVC_years+1),
+                    true,true
+                ));
+                // in case the end trigger has already fired, reactivate the RVC trigger
+                dependent_RVC_extend_effects.push_back(
+                    std::make_shared<Effects::TriggerActivateEffect>(reactive_VC_trigger)
+                );
+                // And move the end trigger to an appropriate place
+                dependent_RVC_extend_effects.push_back(
+                    std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_VC_end_trigger,std::vector<double>{num_RVC_years+1},true,true)
+                );
+                dependent_RVC_extend_effects.push_back(
+                    std::make_shared<Effects::SaveRVC>(RVCEvent::RVCEventType::RVC_EXTEND)
+                );
+                if (num_RVC_years < static_cast<double>(num_RAS_years) && fmod(targetfreq,1) != 0) {
+                    std::cerr << "Warning: Using non-integer targetfreq with dependent RVC and shorter RVC than RAS means that if RAS extends during the period after RVC ends, it'll start again on the period it was on before it ceased, instead of starting new, so it might be on a different phase than you expect. If this is not desired behaviour, change it!\n";
+                }
+
+                // Make all of these conditional on normal VC already being stopped.
+                reactive_AS_extend_trigger->effects.push_back(std::make_shared<Effects::IfElseEffect>(
+                    vc_stopped_condition,
+                    dependent_RVC_extend_effects,
+                    std::vector<std::shared_ptr<Effect>>{}
+                ));
+            }
+
+            reactive_AS_wrap_up_trigger->effects.push_back(std::make_shared<Effects::TriggerDeactivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_AS_extend_trigger}));
+
+            time_triggers.push_back(reactive_AS_screen_trigger);
+            time_triggers.push_back(reactive_AS_wrap_up_trigger);
+            sampled_case_triggers.push_back(reactive_AS_extend_trigger);
+            reactive_AS_screen_start_effects = std::vector<std::shared_ptr<Effect>>{
+                std::make_shared<Effects::TriggerActivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_AS_screen_trigger}),
+                std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_AS_screen_trigger,RAS_years,true,true),
+                std::make_shared<Effects::TriggerActivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_AS_wrap_up_trigger}),
+                std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_AS_wrap_up_trigger,std::vector<double>{RAS_years.back()+1},true,true),
+                std::make_shared<Effects::TriggerActivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_AS_extend_trigger})
+            };
+        }
+
+        // What should you do the moment you find a case in the first place
+        std::vector<std::shared_ptr<Effect>> reactive_AS_on_case_detect_effects {};
+
+        if (dependent_RVC && num_RVC_years > 0) {
+
+            // Make all of these conditional on normal VC already being stopped.
+            auto dependent_reactive_VC_start_effect = std::make_shared<Effects::IfElseEffect>(
+                vc_stopped_condition,
+                reactive_VC_start_effects,
+                std::vector<std::shared_ptr<Effect>>{}
+            );
+
+            if (RVCtiming.find("withRS") != std::string::npos) {
+                reactive_AS_screen_start_effects.push_back(dependent_reactive_VC_start_effect);
+            } else if (RVCtiming.find("withOS") != std::string::npos) {
+                reactive_AS_on_case_detect_effects.push_back(dependent_reactive_VC_start_effect);
+            } else if (RVCtiming == "none") {
+                // Do nothing
+            } else {
+                throw std::string("Invalid value for RVCtiming");
+            }
+        }
+
+        if (one_off_screen) {
+            reactive_AS_on_case_detect_effects.push_back(
+                std::make_shared<Effects::TriggerAddEffect>(main_time_trigger_list,main_case_trigger_list,main_sampled_case_trigger_list, [=](
+                    ModelState const& model_state,
+                    ModelAggregates const& model_aggregates,
+                    TimeTriggerList & target_time_trigger_list,
+                    UnsampledCaseTriggerList const& target_case_trigger_list,
+                    SampledCaseTriggerList const& target_sampled_case_trigger_list
+                ) {
+
+                    double one_off_screen_time = floor(model_state.time) + 1; // Not model_state.time + 0.25 :(
+
+                    std::shared_ptr<UnsampledCaseTriggerList> oneoff_effect_triggerlist = std::make_shared<UnsampledCaseTriggerList>();
+
+                    std::vector<std::shared_ptr<Effect>> oneoff_cleanup_effectlist {
+                        std::make_shared<Effects::TriggerActivateEffect>(
+                            std::vector<std::weak_ptr<Trigger>>{reactive_AS_detect_trigger}
+                        )
+                    };
+
+                    auto make_sure_RS_is_inactive_condition = multi_os ?
+                        static_cast<std::shared_ptr<Condition>>(std::make_shared<TrueCondition>()) :
+                        static_cast<std::shared_ptr<Condition>>(std::make_shared<NotCondition>(std::make_shared<TriggerActiveCondition>(reactive_AS_screen_trigger_only_defined_if_not_multi_os)));
+
+                    std::shared_ptr<TimeTrigger> OS_screen_trigger = std::make_shared<TimeTrigger>(
+                        "OneOff Screen",
+                        one_off_screen_time,Priority::AFFECT_STATE,true,false,
+                        std::vector<std::shared_ptr<Condition>>{
+                            // Make sure actual RS hasn't been activated
+                            make_sure_RS_is_inactive_condition,
+                            // Only run this oneoff screen if there was at least one sampled passive case last year
+                            std::make_shared<SampledCasesCondition>(YearList::last_year(),ComparisonType::GREATER_THAN,0,SampledCaseDef::passive_confirmed(true,true))
+                        },
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::CaseTriggerScope>(
+                                std::vector<std::shared_ptr<Effect>>{
+                                    std::make_shared<Effects::Screen>(
+                                        oneoff_num_function,
+                                        oneoff_strat_function
+                                    )
+                                },
+                                oneoff_effect_triggerlist,
+                                oneoff_cleanup_effectlist
+                            )
+                        }
+                    );
+
+                    if (multi_RVC && RVCtiming.find("withOS") != std::string::npos) {
+
+                        if (fmod(targetfreq,1) != 0) throw std::string("The combination of multiRVC, RVCtiming withOS and non-integer targetfreq has problems. See comments in read_from_matlab.cpp_strategy");
+                        // Basically, the oneoff VC is created for one year and then the RVCs create their own new triggers. This means with non-integer targetfreq, there will be a weird reset. This is fixable (adjust the start on the RVC PeriodicTime) I just haven't done it
+
+                        std::shared_ptr<TimeTrigger> oneoff_VC_trigger_multiRVC = std::make_shared<TimeTrigger>(
+                            "OneOff VC (MultiRVC)",
+                            SpecialTime::periodic(1/targetfreq,one_off_screen_time,one_off_screen_time+1),Priority::ADJUST_PARAMS_PERMANENT,true,false,
+                            std::vector<std::shared_ptr<Condition>>{
+                                make_sure_RS_is_inactive_condition,
+                                std::make_shared<SampledCasesCondition>(YearList::last_year(),ComparisonType::GREATER_THAN,0,SampledCaseDef::passive_confirmed(true,true)),
+                                vc_stopped_condition
+                            },
+                            std::vector<std::shared_ptr<Effect>>{
+                                std::make_shared<Effects::VectorControlDeployment>(VectorControlDeploymentParas::VCDeploymentType::REACTIVE_MULTI_ONEOFF,targetdie,1,area_coverage,infection_coverage)
+                            }
+                        );
+                        target_time_trigger_list.push_back(oneoff_VC_trigger_multiRVC);
+                    }
+
+                    std::shared_ptr<UnsampledCaseTrigger> reactive_AS_start_trigger = std::make_shared<UnsampledCaseTrigger>(
+                        "Create trigger to start reactive screening (if OneOff finds cases)",
+                        UnsampledCaseDef::active_confirmed(count_asymp,true,true,count_falsepos),
+                        false, // run multiple times if multiple cases are found
+                        Priority::PRE_ACTIVATE_TRIGGERS,true,false, // active, run_once
+
+                        std::vector<std::shared_ptr<Condition>>{},
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::TriggerAddEffect>(main_time_trigger_list,main_case_trigger_list,main_sampled_case_trigger_list, [=](
+                                ModelState const& model_state,
+                                ModelAggregates const& model_aggregates,
+                                TimeTriggerList & target_time_trigger_list,
+                                UnsampledCaseTriggerList const& target_case_trigger_list,
+                                SampledCaseTriggerList const& target_sampled_case_trigger_list
+                            ) {
+                                // Add a fix for dependent RVC
+                                std::vector<std::shared_ptr<Effect>> dependent_RVC_start_or_extend_effects {};
+                                if (dependent_RVC && num_RVC_years > 0) {
+
+                                    // Make the AS extender start/extend VC too. If VC has already ceased then restart it, if it's still going, just move the end date.
+                                    dependent_RVC_start_or_extend_effects.push_back(std::make_shared<Effects::IfElseEffect>(
+                                        std::make_shared<TriggerActiveCondition>(
+                                            reactive_VC_trigger
+                                        ),
+                                        std::vector<std::shared_ptr<Effect>>{std::make_shared<Effects::TimeTriggerMoveEffect>(
+                                            reactive_VC_trigger,
+                                            SpecialTime::periodic(1/targetfreq,std::numeric_limits<double>::quiet_NaN(),num_RVC_years+1),
+                                            true,true
+                                        )},
+                                        std::vector<std::shared_ptr<Effect>>{std::make_shared<Effects::TimeTriggerMoveEffect>(
+                                            reactive_VC_trigger,
+                                            SpecialTime::periodic(1/targetfreq,1,num_RVC_years+1),
+                                            true,true
+                                        )}
+                                    ));
+                                    // in case the end trigger has already fired, reactivate the RVC trigger
+                                    dependent_RVC_start_or_extend_effects.push_back(
+                                        std::make_shared<Effects::TriggerActivateEffect>(reactive_VC_trigger)
+                                    );
+                                    // And move the end trigger to an appropriate place
+                                    dependent_RVC_start_or_extend_effects.push_back(
+                                        std::make_shared<Effects::TimeTriggerMoveEffect>(reactive_VC_end_trigger,std::vector<double>{num_RVC_years+1},true,true)
+                                    );
+                                    dependent_RVC_start_or_extend_effects.push_back(
+                                        std::make_shared<Effects::SaveRVC>(RVCEvent::RVCEventType::RVC_EXTEND)
+                                    );
+                                    if (num_RVC_years < static_cast<double>(num_RAS_years) && fmod(targetfreq,1) != 0) {
+                                        std::cerr << "Warning: Using non-integer targetfreq with dependent RVC and shorter RVC than RAS means that if RAS extends during the period after RVC ends, it'll start again on the period it was on before it ceased, instead of starting new, so it might be on a different phase than you expect. If this is not desired behaviour, change it!\n";
+                                    }
+                                }
+
+
+                                // Create a trigger to run at the start of next year
+                                auto conditional_reactive_AS_start_trigger = std::make_shared<TimeTrigger>(
+                                    "Create trigger to start reactive screening (if OneOff finds cases)",
+                                    model_state.year+1,Priority::PRE_PRE_ACTIVATE_TRIGGERS,true,false,
+                                    std::vector<std::shared_ptr<Condition>>{
+                                    },
+                                    std::vector<std::shared_ptr<Effect>>{
+                                        std::make_shared<Effects::IfElseEffect>(
+                                            // Note that this model_state is the INNER model state, i.e. the state when this trigger is created
+                                            // Note that this is not actually a year condition, it's a time condition (I gave it a bad name)
+                                            std::make_shared<SampledCasesCondition>(
+                                                YearList::last_year(),
+                                                ComparisonType::GREATER_THAN,0,
+                                                SampledCaseDef::active_confirmed(count_asymp,true,true,count_falsepos)
+                                            ),
+                                            std::vector<std::shared_ptr<Effect>>{
+                                                // If there were sampled cases, then run the start effects as if they were run now,
+                                                // even though they'll actually be running at the start of next year.
+                                                // Thankfully because this is running with a new PRE_PRE_ACTIVATE_TRIGGERS priority, we know it'll happen first :)
+                                                std::make_shared<Effects::ExecuteAtOtherTime>(model_state.time,model_state.year,reactive_AS_screen_start_effects),
+                                                std::make_shared<Effects::ExecuteAtOtherTime>(model_state.time,model_state.year,dependent_RVC_start_or_extend_effects)
+                                            },
+                                            oneoff_cleanup_effectlist
+                                        )
+                                    }
+                                );
+                                target_time_trigger_list.push_back(conditional_reactive_AS_start_trigger);
+                            })
+                        }
+                    );
+
+                    oneoff_effect_triggerlist->push_back(reactive_AS_start_trigger);
+                    target_time_trigger_list.push_back(OS_screen_trigger);
+                })
+            );
+        } else {
+            reactive_AS_on_case_detect_effects.insert(reactive_AS_on_case_detect_effects.end(),reactive_AS_screen_start_effects.begin(),reactive_AS_screen_start_effects.end());
+        }
+
+        reactive_AS_detect_trigger->effects = reactive_AS_on_case_detect_effects;
+
+        sampled_case_triggers.push_back(reactive_AS_detect_trigger);
+
+        // If there are no screening triggers (i.e. AS has already ceased) start checking for RAS immediately
+        if (screening_triggers.size() == 0) {
+            reactive_AS_detect_trigger->active_by_default = true;
+            reactive_AS_detect_trigger->active = true;
+
+            // If there is no AS then Ryear is not to stop AS but in fact to start AS, so we want to allow the RAS detectors to go a year earlier than AS would actually start
+            // It doesn't matter that we're editing the existing AS stop condition because it isn't used for AS cessation (because there is no AS to cease)
+
+            after_RyearAS->target_time -= 1;
+
+            reactive_AS_detect_trigger->conditions.push_back(AS_stop_condition);
+
+        } else {
+            // AS cessation triggers
+
+            bool y5_AS_present;
+            bool flexible_y5_AS = false;
+            if (reactive_matlab_struct.contains("Y5AS")) {
+                y5_AS_present = import_helpers::stringScalar(reactive_matlab_struct["Y5AS"]) == "strict" || import_helpers::stringScalar(reactive_matlab_struct["Y5AS"]) == "flexible" || import_helpers::stringScalar(reactive_matlab_struct["Y5AS"]) == "Y";
+                if (import_helpers::stringScalar(reactive_matlab_struct["Y5AS"]) == "Y") {
+                    printf("Y5AS should be 'strict' or 'flexible', not 'Y'");
+                }
+                if (import_helpers::stringScalar(reactive_matlab_struct["Y5AS"]) == "flexible") {
+                    flexible_y5_AS = true;
+                }
+            } else {
+                printf("Could not find Y5AS");
+                y5_AS_present = false;
+            }
+
+            double num_AS_years_before_first_stop = import_helpers::typedScalar<double>(reactive_matlab_struct["StoppingAS"]);
+
+            if (num_AS_years_before_first_stop == std::numeric_limits<double>::infinity()) {
+
+                if (y5_AS_present) {
+                    throw std::string("Cannot have Y5AS when AS is set to never cease");
+                }
+
+                AS_stop_condition = std::make_shared<FalseCondition>(); // Never stop AS
+            } else {
+                YearList AS_cessation_check_years = YearList::last_n_years(import_helpers::round(num_AS_years_before_first_stop));
+                AS_stop_condition = std::make_shared<AndCondition>(
+                    std::make_shared<SampledCasesCondition>(AS_cessation_check_years,ComparisonType::EQUAL,0,SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),previous_years,previous_years_sampled_cases,num_realisations),
+                    AS_stop_condition
+                );
+            }
+
+
+            // These two triggers will be pointing at each other so let's initialise them both first so they have memory addresses, then we can define them later.
+            std::shared_ptr<SampledCaseTrigger> cancel_stop_AS_trigger = std::make_shared<SampledCaseTrigger>();
+            std::shared_ptr<TimeTrigger> stop_AS_trigger = std::make_shared<TimeTrigger>();
+
+            std::shared_ptr<Effect> stop_all_screening_now = std::make_shared<Effects::TriggerDeactivateEffect>(import_helpers::convertVector<std::weak_ptr<Trigger>>(screening_triggers)); // Disable all screenings
+
+            std::vector<std::shared_ptr<Effect>> start_detecting_for_reactive_AS_effects {
+                std::make_shared<Effects::TriggerActivateEffect>(reactive_AS_detect_trigger),
+                std::make_shared<Effects::TriggerDeactivateEffect>(std::vector<std::weak_ptr<Trigger>>{cancel_stop_AS_trigger}),
+                stop_all_screening_now // Disable all screenings
+            };
+
+            std::shared_ptr<TimeTrigger> start_detecting_for_reactive_AS_trigger = std::make_shared<TimeTrigger>(
+                "Reactive AS detector activator (Turns on the RAS detector)", // This is its own trigger so it can be moved into the future and activated (eg for y5 screen) then cancelled if necessary
+                SpecialTime::never(),Priority::PRE_ACTIVATE_TRIGGERS,false,true,
+                std::vector<std::shared_ptr<Condition>> {},
+                start_detecting_for_reactive_AS_effects
+            );
+
+            time_triggers.push_back(start_detecting_for_reactive_AS_trigger);
+
+            // Now create the new Trigger objects and assign them at the memory we've already allocated so the pointers work
+
+            std::shared_ptr<Effect> stop_all_screening_except_y5 = std::make_shared<Effects::FilteredTriggerDeactivateEffect>(
+                import_helpers::convertVector<std::weak_ptr<Trigger>>(screening_triggers),
+                [](ModelState const& state, ModelAggregates const& aggregates){
+                    double target_year = floor(state.time)+1; // Next year
+                    return std::function<bool(Trigger const&)>([target_year](Trigger const& screen_trigger){
+                        TimeTrigger const& screen_timetrigger = dynamic_cast<TimeTrigger const&>(screen_trigger);
+                        // #ifdef DEBUG_PRINT
+                        //     out_stream << "FilteredDeactivate: trigger[" << std::get<SpecificTimes>(screen_timetrigger.times.value)[0] << "] target[" << target_year << "] Keep? " << (floor(std::get<SpecificTimes>(screen_timetrigger.times.value)[0]) == target_year ? "Yes" : "No") << "\n";
+                        // #endif
+                        return floor(std::get<SpecificTimes>(screen_timetrigger.times.value)[0]) != target_year;
+                    }); // Deactivate all screens except next year
+                }
+            );
+
+            std::vector<std::shared_ptr<Effect>> as_cessation_effects;
+
+
+            if (y5_AS_present) {
+                if (flexible_y5_AS) {
+
+                    YearList last_five_years = YearList::last_n_years(import_helpers::round(num_AS_years_before_first_stop)+2);
+                    YearList last_four_years = YearList::last_n_years(import_helpers::round(num_AS_years_before_first_stop)+1);
+
+                    as_cessation_effects = {std::make_shared<Effects::IfElseEffect>( // If no cases in last 5 years
+                        std::make_shared<SampledCasesCondition>(last_five_years,ComparisonType::EQUAL,0,SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),previous_years,previous_years_sampled_cases,num_realisations),
+                        start_detecting_for_reactive_AS_effects, // Includes disabling all screenings
+                        std::vector<std::shared_ptr<Effect>>{
+                            std::make_shared<Effects::IfElseEffect>( // Else, if no cases in last 4 years
+                                std::make_shared<SampledCasesCondition>(last_four_years,ComparisonType::EQUAL,0,SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),previous_years,previous_years_sampled_cases,num_realisations),
+                                std::vector<std::shared_ptr<Effect>>{
+                                    std::make_shared<Effects::TriggerActivateEffect>(start_detecting_for_reactive_AS_trigger), // schedule the AS detector to be turned on in 2 years
+                                    std::make_shared<Effects::TimeTriggerMoveEffect>(start_detecting_for_reactive_AS_trigger,std::vector<double>{1},true,true),
+                                    std::make_shared<Effects::TriggerActivateEffect>(cancel_stop_AS_trigger), // be prepared to cancel if a case is detected
+                                    stop_all_screening_now
+                                },
+                                std::vector<std::shared_ptr<Effect>>{
+                                    std::make_shared<Effects::TriggerActivateEffect>(start_detecting_for_reactive_AS_trigger), // schedule the AS detector to be turned on in 2 years
+                                    std::make_shared<Effects::TimeTriggerMoveEffect>(start_detecting_for_reactive_AS_trigger,std::vector<double>{2},true,true),
+                                    std::make_shared<Effects::TriggerActivateEffect>(cancel_stop_AS_trigger), // be prepared to cancel if a case is detected
+                                    stop_all_screening_except_y5
+                                }
+                            )
+                        }
+                    )};
+                } else {
+                    as_cessation_effects = {
+                        std::make_shared<Effects::TriggerActivateEffect>(start_detecting_for_reactive_AS_trigger), // schedule the AS detector to be turned on in 2 years
+                        std::make_shared<Effects::TimeTriggerMoveEffect>(start_detecting_for_reactive_AS_trigger,std::vector<double>{2},true,true),
+                        std::make_shared<Effects::TriggerActivateEffect>(cancel_stop_AS_trigger), // be prepared to cancel if a case is detected
+                        stop_all_screening_except_y5
+                    };
+                }
+            } else {
+                as_cessation_effects = {
+                    stop_all_screening_now,
+                    std::make_shared<Effects::TriggerActivateEffect>(reactive_AS_detect_trigger), // directly turn on the AS detector isntead of scheduling it
+                };
+            }
+
+            *stop_AS_trigger = TimeTrigger(
+                "Stop AS",
+                SpecialTime::always(),Priority::ACTIVATE_TRIGGERS,true,true,
+                std::vector<std::shared_ptr<Condition>> {
+                    AS_stop_condition
+                },
+                as_cessation_effects
+            );
+
+            *cancel_stop_AS_trigger = SampledCaseTrigger(
+                "Cancel AS Cessation",
+                SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),
+                false, // run multiple times if multiple cases are found
+                Priority::ACTIVATE_TRIGGERS,false,true, // active, run_once
+                std::vector<std::shared_ptr<Condition>> {
+                    //AS_stop_condition // is this necessary?
+                },
+                std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::TriggerActivateEffect>(import_helpers::convertVector<std::weak_ptr<Trigger>>(screening_triggers)),
+                    std::make_shared<Effects::TriggerActivateEffect>(stop_AS_trigger),
+                    std::make_shared<Effects::TriggerDeactivateEffect>(start_detecting_for_reactive_AS_trigger)
+                }
+            );
+
+            time_triggers.push_back(stop_AS_trigger);
+            sampled_case_triggers.push_back(cancel_stop_AS_trigger);
+        }
+
+
+
+        // If there are no VC triggers (i.e. VC has already ceased) start checking for RVC immediately
+        if (vc_triggers.size() == 0) {
+            reactive_VC_detect_trigger->active_by_default = true;
+            reactive_VC_detect_trigger->active = true;
+
+            reactive_VC_detect_trigger->conditions.push_back(VC_start_checking_condition);
+
+        } else {
+            // VC cessation trigger
+
+            int num_VC_years_before_first_stop = import_helpers::round(import_helpers::typedScalar<double>(reactive_matlab_struct["StoppingVC"]));
+
+            std::shared_ptr<TimeTrigger> stop_VC_trigger = std::make_shared<TimeTrigger>(
+                "Stop VC",
+                SpecialTime::always(),Priority::ACTIVATE_TRIGGERS,true,true,
+                std::vector<std::shared_ptr<Condition>> {
+                    std::make_shared<SampledCasesCondition>(YearList::last_n_years(num_VC_years_before_first_stop),ComparisonType::EQUAL,0,SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),previous_years,previous_years_sampled_cases,num_realisations),
+                    VC_stop_condition
+                },
+                std::vector<std::shared_ptr<Effect>>{
+                    std::make_shared<Effects::TriggerDeactivateEffect>(import_helpers::convertVector<std::weak_ptr<Trigger>>(vc_triggers))
+                }
+            );
+            if (!dependent_RVC) { // If we have dependent RVC and try to activate this trigger, we'll get an error because it will have been destroyed and the weak pointer will be dangling.
+                stop_VC_trigger->effects.push_back(
+                    std::make_shared<Effects::TriggerActivateEffect>(std::vector<std::weak_ptr<Trigger>>{reactive_VC_detect_trigger})
+                );
+            }
+
+            time_triggers.push_back(stop_VC_trigger);
+        }
+
+
+        // Passive Screening cessation
+
+        constexpr int num_years_no_cases_for_PS_scaleback = 10;
+
+        std::shared_ptr<TimeTrigger> ps_stop_trigger = std::make_shared<TimeTrigger>(
+            "PS stop", SpecialTime::start_of_year(), Priority::ADJUST_PARAMS_PERMANENT,
+            true, true,
+            std::vector<std::shared_ptr<Condition>>{
+                std::make_shared<YearCondition>(ComparisonType::GREATER_THAN_OR_EQUAL,RyearPS),
+                std::make_shared<SampledCasesCondition>(YearList::last_n_years(num_years_no_cases_for_PS_scaleback),ComparisonType::EQUAL,0,SampledCaseDef::all_confirmed(count_asymp,true,true,count_falsepos),previous_years,previous_years_sampled_cases,num_realisations)
+            },
+            std::vector<std::shared_ptr<Effect>>{
+                // Remove any improvement to PS by leaving the base values as they are and setting the amplitudes to zero
+                std::make_shared<Effects::PassiveSet>(std::numeric_limits<double>::quiet_NaN(),std::numeric_limits<double>::quiet_NaN(),0,0),
+                std::make_shared<Effects::SavePSEvent>(PSEvent::PSEventType::PS_SCALEBACK)
+            }
+        );
+
+        time_triggers.push_back(ps_stop_trigger);
+
+
+
+
+
+
+
+
+
+
+
+
+
+        main_time_trigger_list->insert(time_triggers.begin(),time_triggers.end());
+        main_case_trigger_list->insert(case_triggers.begin(),case_triggers.end());
+        main_sampled_case_trigger_list->insert(sampled_case_triggers.begin(),sampled_case_triggers.end());
+
+        return;
+    }
+}

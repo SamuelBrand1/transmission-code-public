@@ -1,0 +1,625 @@
+#include "ODEHATmodel.hpp"
+#include <mex.hpp>
+#include <mexAdapter.hpp>
+#include <cstdint>
+
+void ODEHATmodel_format::writeOutputs(ModelInstance const& model, matlab::mex::ArgumentList& target, std::vector<int> const& output_years, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr) {
+
+    matlab::data::ArrayFactory factory;
+
+    size_t num_outputs = target.size();
+
+    std::vector<matlab::data::Array> event_outputs {};
+    std::vector<matlab::data::Array> classes_outputs {};
+    std::vector<matlab::data::Array> aggregates_outputs {};
+    std::vector<matlab::data::Array> sampled_cases_outputs {};
+
+    for (size_t i_realisation = 0; i_realisation < model.num_realisations; ++i_realisation) {
+        switch (num_outputs) {
+            case 4:
+                sampled_cases_outputs.push_back(makeSampledCasesTable(factory,matlabPtr,model.sampled_cases_outputs[i_realisation],output_years));
+                [[fallthrough]];
+            case 3:
+                event_outputs.push_back(makeEventTable(factory,matlabPtr,model.event_outputs[i_realisation]));
+                [[fallthrough]];
+            case 2:
+                aggregates_outputs.push_back(makeAggregatesTable(factory,matlabPtr,model.cases_outputs[i_realisation],model.prevalence_outputs[i_realisation],output_years));
+                [[fallthrough]];
+            case 1:
+                classes_outputs.push_back(makeClassesTable(factory,matlabPtr,model.state_outputs[i_realisation]));
+            break;
+        };
+    }
+
+
+
+
+
+    switch (model.num_realisations) {
+        case 1:
+            switch (num_outputs) {
+                case 4:
+                    target[3] = std::move(sampled_cases_outputs[0]);
+                    [[fallthrough]];
+                case 3:
+                    target[2] = std::move(event_outputs[0]);
+                    [[fallthrough]];
+                case 2:
+                    target[1] = std::move(aggregates_outputs[0]);
+                    [[fallthrough]];
+                case 1:
+                    target[0] = std::move(classes_outputs[0]);
+                break;
+            };
+            break;
+        default:
+            switch (num_outputs) {
+                case 4:
+                    target[3] = factory.createCellArray(matlab::data::ArrayDimensions{model.num_realisations});
+                    for (size_t i = 0; i < model.num_realisations; ++i) {
+                        target[3][i] = std::move(sampled_cases_outputs[i]);
+                    }
+                    [[fallthrough]];
+                case 3:
+                    target[2] = factory.createCellArray(matlab::data::ArrayDimensions{model.num_realisations});
+                    for (size_t i = 0; i < model.num_realisations; ++i) {
+                        target[2][i] = std::move(event_outputs[i]);
+                    }
+                    [[fallthrough]];
+                case 2:
+                    target[1] = factory.createCellArray(matlab::data::ArrayDimensions{model.num_realisations});
+                    for (size_t i = 0; i < model.num_realisations; ++i) {
+                        target[1][i] = std::move(aggregates_outputs[i]);
+                    }
+                    [[fallthrough]];
+                case 1:
+                    target[0] = factory.createCellArray(matlab::data::ArrayDimensions{model.num_realisations});
+                    for (size_t i = 0; i < model.num_realisations; ++i) {
+                        target[0][i] = std::move(classes_outputs[i]);
+                    }
+                break;
+            };
+            break;
+    }
+    return;
+}
+
+matlab::data::Array ODEHATmodel_format::makeClassesTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, std::vector<std::pair<double,State>> const& states) {
+
+    constexpr size_t num_columns = 47;
+
+    size_t num_rows = states.size();
+    std::vector<matlab::data::TypedArray<double>> columns;
+    std::vector<matlab::data::TypedIterator<double>> column_iterators;
+    columns.reserve(num_columns);
+    column_iterators.reserve(num_columns);
+
+    const std::vector<double> zeros(num_rows,0.0);
+
+    for (size_t i = 0; i < num_columns; ++i) {
+        columns.push_back(factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end()));
+        column_iterators.push_back(columns[i].begin());
+    }
+    for (std::pair<double,State> const& row : states) {
+        double const& t = row.first;
+        State const& state = row.second;
+        *column_iterators[0]++ = t;
+        for (size_t i = 0; i < 5; ++i) {
+            *column_iterators[1+i]++ = state.S_H[i];
+            *column_iterators[6+i]++ = state.E_H[i];
+            *column_iterators[11+i]++ = state.IS_H[i];
+            *column_iterators[16+i]++ = state.I1_H[i];
+            *column_iterators[21+i]++ = state.I2_H[i];
+            *column_iterators[26+i]++ = state.R_H[i];
+        }
+        *column_iterators[31]++ = state.P_V[0];
+        *column_iterators[32]++ = state.P_V[1];
+        *column_iterators[33]++ = state.S_V[0];
+        *column_iterators[34]++ = state.S_V[1];
+        *column_iterators[35]++ = state.G_V[0];
+        *column_iterators[36]++ = state.G_V[1];
+        *column_iterators[37]++ = state.E1_V[0];
+        *column_iterators[38]++ = state.E1_V[1];
+        *column_iterators[39]++ = state.E2_V[0];
+        *column_iterators[40]++ = state.E2_V[1];
+        *column_iterators[41]++ = state.E3_V[0];
+        *column_iterators[42]++ = state.E3_V[1];
+        *column_iterators[43]++ = state.I_V[0];
+        *column_iterators[44]++ = state.I_V[1];
+        *column_iterators[45]++ = state.vector_control_area_weight[0];
+        *column_iterators[46]++ = state.vector_control_area_weight[1];
+    };
+
+    std::vector<matlab::data::Array> args (num_columns + 2);
+    for (size_t i = 0; i < num_columns; ++i) {
+        args[i] = std::move(columns[i]);
+    }
+    args[num_columns] = factory.createCharArray(u"VariableNames");
+    args[num_columns + 1] = factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Time",
+        u"S_H1",u"S_H2",u"S_H3",u"S_H4",u"S_A",
+        u"E_H1",u"E_H2",u"E_H3",u"E_H4",u"E_A",
+        u"IS_H1",u"IS_H2",u"IS_H3",u"IS_H4",u"IS_A",
+        u"I1_H1",u"I1_H2",u"I1_H3",u"I1_H4",u"I1_A",
+        u"I2_H1",u"I2_H2",u"I2_H3",u"I2_H4",u"I2_A",
+        u"R_H1",u"R_H2",u"R_H3",u"R_H4",u"R_A",
+        u"P_VC",u"P_VU",u"S_VC",u"S_VU",u"G_VC",u"G_VU",
+        u"E1_VC",u"E1_VU",u"E2_VC",u"E2_VU",u"E3_VC",u"E3_VU",
+        u"I_VC",u"I_VU",u"AreaCovered",u"AreaUncovered"
+    });
+    return matlabPtr->feval("table",args);
+}
+matlab::data::Array ODEHATmodel_format::makeAggregatesTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, UnsampledCasesTable const& cases, PrevalenceTable const& prevalences, std::vector<int> const& years) {
+
+    constexpr size_t num_columns = 27;
+
+    // assert(cases.minYear == prevalences.minYear);
+    // assert(cases.maxYear == prevalences.maxYear);
+    // assert(cases.size() == prevalences.size());
+
+    size_t num_rows = years.size();
+
+    const std::vector<double> zeros(num_rows,0.0);
+
+    std::vector<matlab::data::TypedArray<double>> columns;
+    std::vector<matlab::data::TypedIterator<double>> column_iterators;
+    column_iterators.reserve(num_columns);
+    columns.reserve(num_columns);
+    for (size_t i = 0; i < num_columns; ++i) {
+        columns.push_back(factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end()));
+        column_iterators.push_back(columns[i].begin());
+    }
+
+    for (int year : years) {
+        Prevalence const& year_prevalence = prevalences[year];
+        UnsampledCases const& year_cases = cases[year];
+        *column_iterators[0]++ = static_cast<double>(year);
+        *column_iterators[1]++ = year_cases.ActiveS;
+        *column_iterators[2]++ = year_cases.Active1;
+        *column_iterators[3]++ = year_cases.Active2;
+        *column_iterators[4]++ = year_cases.ActiveFP;
+        *column_iterators[5]++ = year_cases.ActiveTTS;
+        *column_iterators[6]++ = year_cases.ActiveTT1;
+        *column_iterators[7]++ = year_cases.ActiveTT2;
+        *column_iterators[8]++ = year_cases.ActiveTTFP;
+        *column_iterators[9]++ = year_cases.Passive1;
+        *column_iterators[10]++ = year_cases.Passive2;
+        *column_iterators[11]++ = year_cases.Deaths;
+        *column_iterators[12]++ = year_prevalence.PersonYrsS;
+        *column_iterators[13]++ = year_prevalence.PersonYrs1;
+        *column_iterators[14]++ = year_prevalence.PersonYrs2;
+        *column_iterators[15]++ = year_prevalence.AnimalYrs;
+        *column_iterators[16]++ = year_cases.NewInfH;
+        *column_iterators[17]++ = year_cases.NewInfA;
+        *column_iterators[18]++ = year_prevalence.Transmission;
+        *column_iterators[19]++ = year_prevalence.PerfectSpec;
+        *column_iterators[20]++ = std::numeric_limits<double>::quiet_NaN(); // NoInfHost (TODO: why NAN?)
+        *column_iterators[21]++ = year_prevalence.MeanPrevPctH;
+        *column_iterators[22]++ = year_prevalence.MeanPrevPctS;
+        *column_iterators[23]++ = year_prevalence.MeanPrevPctA;
+        *column_iterators[24]++ = year_prevalence.MeanPrevPctV;
+        *column_iterators[25]++ = year_prevalence.MeanPrevPctVsal;
+        *column_iterators[26]++ = year_prevalence.Infection;
+    };
+
+    std::vector<matlab::data::Array> args (num_columns + 2);
+    for (size_t i = 0; i < num_columns; ++i) {
+        args[i] = std::move(columns[i]);
+    }
+    args[num_columns] = factory.createCharArray(u"VariableNames");
+    args[num_columns + 1] = factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Year",
+        u"ActiveMS",u"ActiveM1",u"ActiveM2",u"ActiveMFP",
+        u"RDTMS",u"RDTM1",u"RDTM2",u"RDTMFP",
+        u"PassiveM1",u"PassiveM2",
+        u"DeathsM",u"PersonYrsMS",u"PersonYrsM1",u"PersonYrsM2",u"AnimalYrsM",u"NewInfHM",u"NewInfAM",
+        u"Transmission",u"PerfectSpec",u"NoInfHost",
+        u"MeanPrevPctH",u"MeanPrevPctS",u"MeanPrevPctA",u"MeanPrevPctV",u"MeanPrevPctVsal",
+        u"Infection"
+    });
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array ODEHATmodel_format::makeSampledCasesTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, SampledCasesTable const& cases, std::vector<int> const& years) {
+
+    constexpr size_t num_columns = 16;
+
+    size_t num_rows = years.size();
+
+    const std::vector<double> zeros(num_rows,0.0);
+
+    std::vector<matlab::data::TypedArray<double>> columns;
+    std::vector<matlab::data::TypedIterator<double>> column_iterators;
+    column_iterators.reserve(num_columns);
+    columns.reserve(num_columns);
+    for (size_t i = 0; i < num_columns; ++i) {
+        columns.push_back(factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end()));
+        column_iterators.push_back(columns[i].begin());
+    }
+
+    for (int year : years) {
+        SampledCases const& year_cases = cases[year];
+        *column_iterators[0]++ = static_cast<double>(year);
+        *column_iterators[1]++ = year_cases.ActiveS;
+        *column_iterators[2]++ = year_cases.Active1;
+        *column_iterators[3]++ = year_cases.Active2;
+        *column_iterators[4]++ = year_cases.ActiveSFP;
+        *column_iterators[5]++ = year_cases.Active1FP;
+        *column_iterators[6]++ = year_cases.Active2FP;
+        *column_iterators[7]++ = year_cases.ActiveTTS;
+        *column_iterators[8]++ = year_cases.ActiveTT1;
+        *column_iterators[9]++ = year_cases.ActiveTT2;
+        *column_iterators[10]++ = year_cases.ActiveTTSFP;
+        *column_iterators[11]++ = year_cases.ActiveTT1FP;
+        *column_iterators[12]++ = year_cases.ActiveTT2FP;
+        *column_iterators[13]++ = year_cases.Passive1;
+        *column_iterators[14]++ = year_cases.Passive2;
+        *column_iterators[15]++ = year_cases.Deaths;
+    };
+
+    std::vector<matlab::data::Array> args (num_columns + 2);
+    for (size_t i = 0; i < num_columns; ++i) {
+        args[i] = std::move(columns[i]);
+    }
+    args[num_columns] = factory.createCharArray(u"VariableNames");
+    args[num_columns + 1] = factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Year",
+        u"ActiveS",u"Active1",u"Active2",u"ActiveSFP",u"Active1FP",u"Active2FP",
+        u"RDTS",u"RDT1",u"RDT2",u"RDTSFP",u"RDT1FP",u"RDT2FP",
+        u"Passive1",u"Passive2",u"Deaths"
+    });
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array makeVCeventTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, std::vector<std::shared_ptr<VCdeploymentEvent>> const& vc_events) {
+
+    size_t num_rows = vc_events.size();
+
+    const std::vector<double> zeros(num_rows,0.0);
+    const std::vector<std::string> empty_strings(num_rows,"");
+
+    matlab::data::TypedArray<double> times = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end());
+    matlab::data::TypedArray<double> target_die = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end());
+    matlab::data::TypedArray<double> num_units = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end());
+    matlab::data::TypedArray<matlab::data::MATLABString> types = factory.createArray<std::vector<std::string>::const_iterator,std::string>(matlab::data::ArrayDimensions{num_rows,1},empty_strings.begin(),empty_strings.end());
+
+    matlab::data::TypedIterator<double> times_it = times.begin();
+    matlab::data::TypedIterator<double> target_die_it = target_die.begin();
+    matlab::data::TypedIterator<double> num_units_it = num_units.begin();
+    matlab::data::TypedIterator<matlab::data::MATLABString> type_it = types.begin();
+
+    for (std::shared_ptr<VCdeploymentEvent> event_ptr : vc_events) {
+        VCdeploymentEvent const& event = *event_ptr;
+        *(times_it++) = event.time;
+        *(target_die_it++) = event.target_die;
+        *(num_units_it++) = event.num_units;
+        *(type_it++) = to_string(event.vc_type);
+    }
+
+    std::vector<matlab::data::Array> args;
+    args.push_back(std::move(times));
+    args.push_back(std::move(target_die));
+    args.push_back(std::move(num_units));
+    args.push_back(std::move(types));
+    const size_t num_columns = args.size();
+    args.push_back(factory.createCharArray(u"VariableNames"));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Time",
+        u"target_die",u"num_units",
+        u"type"
+    }));
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array makeRVCEventTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, std::vector<std::shared_ptr<RVCEvent>> const& rvc_events) {
+
+    size_t num_rows = rvc_events.size();
+
+    const std::vector<double> zeros(num_rows,0.0);
+    matlab::data::TypedArray<double> times = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end());
+
+    matlab::data::TypedIterator<double> times_it = times.begin();
+
+    for (std::shared_ptr<RVCEvent> event_ptr : rvc_events) {
+        RVCEvent const& event = *event_ptr;
+        *(times_it++) = event.time;
+    }
+
+    std::vector<matlab::data::Array> args;
+    args.push_back(std::move(times));
+    const size_t num_columns = args.size();
+    args.push_back(factory.createCharArray(u"VariableNames"));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Time"
+    }));
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array makePSEventTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, std::vector<std::shared_ptr<PSEvent>> const& ps_events) {
+
+    size_t num_rows = ps_events.size();
+
+    const std::vector<double> zeros(num_rows,0.0);
+    matlab::data::TypedArray<double> times = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end());
+    std::vector<std::u16string> ps_event_type(num_rows,u"");
+
+    matlab::data::TypedIterator<double> times_it = times.begin();
+    std::vector<std::u16string>::iterator ps_event_type_it = ps_event_type.begin();
+
+    for (std::shared_ptr<PSEvent> event_ptr : ps_events) {
+        PSEvent const& event = *event_ptr;
+        *(times_it++) = event.time;
+        switch (event.ps_event_type) {
+        case PSEvent::PSEventType::PS_SCALEBACK:
+            (*ps_event_type_it++) = u"Scaleback";
+            break;
+        }
+    }
+
+    std::vector<matlab::data::Array> args;
+    args.push_back(std::move(times));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_rows},ps_event_type.begin(),ps_event_type.end()));
+    const size_t num_columns = args.size();
+    args.push_back(factory.createCharArray(u"VariableNames"));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Time",
+        u"Event",
+    }));
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array makeScreenEventTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, std::vector<std::shared_ptr<ScreenEvent>> const& screen_events) {
+
+    size_t num_rows = screen_events.size();
+
+    const std::vector<double> zeros(num_rows,0.0);
+
+    matlab::data::TypedArray<double> times = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end());
+    matlab::data::TypedArray<double> number = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros.begin(),zeros.end());
+
+    std::vector<std::u16string> strat(num_rows,u"");
+
+    matlab::data::TypedIterator<double> times_it = times.begin();
+    matlab::data::TypedIterator<double> number_it = number.begin();
+    std::vector<std::u16string>::iterator strat_it = strat.begin();
+
+    for (std::shared_ptr<ScreenEvent> event_ptr : screen_events) {
+        ScreenEvent const& event = *event_ptr;
+        *(times_it++) = event.time;
+        *(number_it++) = event.num_people_screened;
+        switch (event.strategy) {
+        case ScreeningStrategy::traditional:
+            (*strat_it++) = u"traditional";
+            break;
+        case ScreeningStrategy::equal:
+            (*strat_it++) = u"equal";
+            break;
+        case ScreeningStrategy::improved:
+            (*strat_it++) = u"improved";
+            break;
+        case ScreeningStrategy::high:
+            (*strat_it++) = u"high";
+            break;
+        case ScreeningStrategy::none:
+            (*strat_it++) = u"none";
+            break;
+        }
+    }
+
+    std::vector<matlab::data::Array> args;
+    args.push_back(std::move(times));
+    args.push_back(std::move(number));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_rows},strat.begin(),strat.end()));
+    const size_t num_columns = args.size();
+    args.push_back(factory.createCharArray(u"VariableNames"));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Time",
+        u"PeopleScreened",u"Strategy"
+    }));
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array makeInfectionEventTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, std::vector<std::shared_ptr<InfectionEvent>> const& infection_events) {
+
+    size_t num_rows = infection_events.size();
+
+    const std::vector<double> zeros_double(num_rows,0.0);
+    const std::vector<std::uint64_t> zeros_uint(num_rows,0);
+
+    matlab::data::TypedArray<double> times = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros_double.begin(),zeros_double.end());
+    matlab::data::TypedArray<std::uint64_t> pop_class = factory.createArray<std::vector<std::uint64_t>::const_iterator,std::uint64_t>(matlab::data::ArrayDimensions{num_rows,1},zeros_uint.begin(),zeros_uint.end());
+    matlab::data::TypedArray<std::uint64_t> number = factory.createArray<std::vector<std::uint64_t>::const_iterator,std::uint64_t>(matlab::data::ArrayDimensions{num_rows,1},zeros_uint.begin(),zeros_uint.end());
+
+    matlab::data::TypedIterator<double> times_it = times.begin();
+    matlab::data::TypedIterator<std::uint64_t> pop_class_it = pop_class.begin();
+    matlab::data::TypedIterator<std::uint64_t> number_it = number.begin();
+
+    for (std::shared_ptr<InfectionEvent> event_ptr : infection_events) {
+        InfectionEvent const& event = *event_ptr;
+        *(times_it++) = event.time;
+        *(pop_class_it++) = event.population_class;
+        *(number_it++) = event.num_infections;
+    }
+
+    std::vector<matlab::data::Array> args;
+    args.push_back(std::move(times));
+    args.push_back(std::move(pop_class));
+    args.push_back(std::move(number));
+    const size_t num_columns = args.size();
+    args.push_back(factory.createCharArray(u"VariableNames"));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Time",
+        u"PopulationClass",u"NumInfections"
+    }));
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array makeCaseEventTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, std::vector<std::shared_ptr<CaseEvent>> const& case_events) {
+
+    size_t num_rows = case_events.size();
+
+    const std::vector<double> zeros_double(num_rows,0.0);
+    const std::vector<std::u16string> zeros_u16string(num_rows,u"");
+    const std::vector<std::uint64_t> zeros_uint(num_rows,0);
+
+    matlab::data::TypedArray<double> times = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros_double.begin(),zeros_double.end());
+    matlab::data::TypedArray<matlab::data::MATLABString> stage = factory.createArray<std::vector<matlab::data::String>::const_iterator,matlab::data::String>(matlab::data::ArrayDimensions{num_rows,1},zeros_u16string.begin(),zeros_u16string.end());
+    matlab::data::TypedArray<matlab::data::MATLABString> type = factory.createArray<std::vector<matlab::data::String>::const_iterator,matlab::data::String>(matlab::data::ArrayDimensions{num_rows,1},zeros_u16string.begin(),zeros_u16string.end());
+    matlab::data::TypedArray<std::uint64_t> number = factory.createArray<std::vector<std::uint64_t>::const_iterator,std::uint64_t>(matlab::data::ArrayDimensions{num_rows,1},zeros_uint.begin(),zeros_uint.end());
+
+    matlab::data::TypedIterator<double> times_it = times.begin();
+    matlab::data::TypedIterator<matlab::data::MATLABString> stage_it = stage.begin();
+    matlab::data::TypedIterator<matlab::data::MATLABString> type_it = type.begin();
+    matlab::data::TypedIterator<std::uint64_t> number_it = number.begin();
+
+    for (std::shared_ptr<CaseEvent> event_ptr : case_events) {
+        CaseEvent const& event = *event_ptr;
+        *(times_it++) = event.time;
+        switch (event.stage) {
+        case CaseEvent::InfectionStage::UNINFECTED:
+            *(stage_it++) = u"FP";
+            break;
+        case CaseEvent::InfectionStage::STAGE_S:
+            *(stage_it++) = u"S";
+            break;
+        case CaseEvent::InfectionStage::STAGE_1:
+            *(stage_it++) = u"1";
+            break;
+        case CaseEvent::InfectionStage::STAGE_2:
+            *(stage_it++) = u"2";
+            break;
+        }
+        switch (event.type) {
+        case CaseEvent::DetectionType::PASSIVE:
+            *(type_it++) = u"Passive";
+            break;
+        case CaseEvent::DetectionType::ACTIVE_UNCONFIRMED:
+            *(type_it++) = u"ActiveUnconfirmed";
+            break;
+        case CaseEvent::DetectionType::ACTIVE_CONFIRMED:
+            *(type_it++) = u"ActiveConfirmed";
+            break;
+        }
+        *(number_it++) = event.num_cases;
+    }
+
+    std::vector<matlab::data::Array> args;
+    args.push_back(std::move(times));
+    args.push_back(std::move(stage));
+    args.push_back(std::move(type));
+    args.push_back(std::move(number));
+    const size_t num_columns = args.size();
+    args.push_back(factory.createCharArray(u"VariableNames"));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Time",
+        u"Stage",u"DetectionStage",u"NumInfections"
+    }));
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array makeDeathEventTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, std::vector<std::shared_ptr<DeathEvent>> const& death_events) {
+
+    size_t num_rows = death_events.size();
+
+    const std::vector<double> zeros_double(num_rows,0.0);
+    const std::vector<std::uint64_t> zeros_uint(num_rows,0);
+
+    matlab::data::TypedArray<double> times = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros_double.begin(),zeros_double.end());
+    matlab::data::TypedArray<std::uint64_t> pop_class = factory.createArray<std::vector<std::uint64_t>::const_iterator,std::uint64_t>(matlab::data::ArrayDimensions{num_rows,1},zeros_uint.begin(),zeros_uint.end());
+    matlab::data::TypedArray<std::uint64_t> number = factory.createArray<std::vector<std::uint64_t>::const_iterator,std::uint64_t>(matlab::data::ArrayDimensions{num_rows,1},zeros_uint.begin(),zeros_uint.end());
+
+    matlab::data::TypedIterator<double> times_it = times.begin();
+    matlab::data::TypedIterator<std::uint64_t> pop_class_it = pop_class.begin();
+    matlab::data::TypedIterator<std::uint64_t> number_it = number.begin();
+
+    for (std::shared_ptr<DeathEvent> event_ptr : death_events) {
+        DeathEvent const& event = *event_ptr;
+        *(times_it++) = event.time;
+        *(pop_class_it++) = event.population_class;
+        *(number_it++) = event.num_deaths;
+    }
+
+    std::vector<matlab::data::Array> args;
+    args.push_back(std::move(times));
+    args.push_back(std::move(pop_class));
+    args.push_back(std::move(number));
+    const size_t num_columns = args.size();
+    args.push_back(factory.createCharArray(u"VariableNames"));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Time",
+        u"PopulationClass",u"NumDeaths"
+    }));
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array makeEliminationEventTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, std::vector<std::shared_ptr<EliminationEvent>> const& elimination_events) {
+
+    size_t num_rows = elimination_events.size();
+
+    const std::vector<double> zeros_double(num_rows,0.0);
+    const std::vector<std::u16string> zeros_u16string(num_rows,u"");
+
+    matlab::data::TypedArray<double> times = factory.createArray<std::vector<double>::const_iterator,double>(matlab::data::ArrayDimensions{num_rows,1},zeros_double.begin(),zeros_double.end());
+    matlab::data::TypedArray<matlab::data::MATLABString> category = factory.createArray<std::vector<matlab::data::String>::const_iterator,matlab::data::String>(matlab::data::ArrayDimensions{num_rows,1},zeros_u16string.begin(),zeros_u16string.end());
+    
+    matlab::data::TypedIterator<double> times_it = times.begin();
+    matlab::data::TypedIterator<matlab::data::MATLABString> category_it = category.begin();
+
+    for (std::shared_ptr<EliminationEvent> event_ptr : elimination_events) {
+        EliminationEvent const& event = *event_ptr;
+        *(times_it++) = event.time;
+        switch (event.category) {
+        case EliminationEvent::Category::BOTH:
+            *(category_it++) = u"Both";
+            break;
+        case EliminationEvent::Category::HUMAN:
+            *(category_it++) = u"HumanOnly";
+            break;
+        case EliminationEvent::Category::ANIMAL:
+            *(category_it++) = u"AnimalOnly";
+            break;
+        }
+    }
+
+    std::vector<matlab::data::Array> args;
+    args.push_back(std::move(times));
+    args.push_back(std::move(category));
+    const size_t num_columns = args.size();
+    args.push_back(factory.createCharArray(u"VariableNames"));
+    args.push_back(factory.createArray(matlab::data::ArrayDimensions{num_columns},{
+        u"Time",
+        u"Category"
+    }));
+    return matlabPtr->feval("table",args);
+}
+
+matlab::data::Array ODEHATmodel_format::makeEventTable(matlab::data::ArrayFactory& factory, std::shared_ptr<matlab::engine::MATLABEngine> matlabPtr, EventTable const& events) {
+    matlab::data::Array vc_table = makeVCeventTable(factory,matlabPtr,events.vc_events);
+    matlab::data::Array as_table = makeScreenEventTable(factory,matlabPtr,events.screen_events);
+    matlab::data::Array rvc_table = makeRVCEventTable(factory,matlabPtr,events.rvc_events);
+    matlab::data::Array ps_table = makePSEventTable(factory,matlabPtr,events.ps_events);
+    matlab::data::Array infection_table = makeInfectionEventTable(factory,matlabPtr,events.infection_events);
+    matlab::data::Array case_table = makeCaseEventTable(factory,matlabPtr,events.case_events);
+    matlab::data::Array death_table = makeDeathEventTable(factory,matlabPtr,events.death_events);
+    matlab::data::Array elimination_table = makeEliminationEventTable(factory,matlabPtr,events.elimination_events);
+
+    std::vector<matlab::data::Array> args;
+    args.push_back(factory.createCharArray(u"VC"));
+    args.push_back(vc_table);
+    args.push_back(factory.createCharArray(u"AS"));
+    args.push_back(as_table);
+    args.push_back(factory.createCharArray(u"RVC"));
+    args.push_back(rvc_table);
+    args.push_back(factory.createCharArray(u"PS"));
+    args.push_back(ps_table);
+    args.push_back(factory.createCharArray(u"Infection"));
+    args.push_back(infection_table);
+    args.push_back(factory.createCharArray(u"Case"));
+    args.push_back(case_table);
+    args.push_back(factory.createCharArray(u"Death"));
+    args.push_back(death_table);
+    args.push_back(factory.createCharArray(u"Elimination"));
+    args.push_back(elimination_table);
+
+    return matlabPtr->feval("struct",args);
+}
